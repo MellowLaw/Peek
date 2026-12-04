@@ -370,9 +370,14 @@ fn poll_catcher_tick(app: &AppHandle, state: &Mutex<CatcherState>) {
             return;
         }
         if st.in_file_drag {
-            let rect = st.current_rect;
+            let prev_rect = st.current_rect;
             drop(st);
-            position_catcher_hwnd(hwnd, rect);
+            if let Some(next_rect) = expanded_drop_rect(app) {
+                if next_rect != prev_rect {
+                    state.lock().unwrap().current_rect = next_rect;
+                    position_catcher_hwnd(hwnd, next_rect);
+                }
+            }
             return;
         }
     }

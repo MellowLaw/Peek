@@ -387,9 +387,16 @@ pub fn start_visibility_watcher(
                     break;
                 }
 
+                let overlay_active = app
+                    .try_state::<crate::capture::CaptureState>()
+                    .is_some_and(|c| c.is_overlay_active());
+
                 #[cfg(windows)]
                 {
-                    if !hide_fs {
+                    if overlay_active {
+                        was_in_zone = false;
+                        dwell_started = None;
+                    } else if !hide_fs {
                         if app
                             .state::<FullscreenActive>()
                             .0
@@ -451,7 +458,8 @@ pub fn start_visibility_watcher(
                     hide_fs && app.state::<FullscreenActive>().0.load(Ordering::Relaxed);
                 let user_hidden = app.state::<UserHidden>().0.load(Ordering::Relaxed);
                 let is_hidden = *app.state::<CurrentMode>().0.lock().unwrap() == Mode::Hidden;
-                let watch_cursor = !user_hidden && is_hidden && (!always_vis || fs_active);
+                let watch_cursor =
+                    !overlay_active && !user_hidden && is_hidden && (!always_vis || fs_active);
 
                 #[cfg(windows)]
                 {
@@ -725,6 +733,13 @@ pub async fn prepare_island_transition(
         + 1;
     let fs_active = app.state::<FullscreenActive>().0.load(Ordering::Relaxed);
     let user_hidden = app.state::<UserHidden>().0.load(Ordering::Relaxed);
+    let overlay_active = app
+        .try_state::<crate::capture::CaptureState>()
+        .is_some_and(|c| c.is_overlay_active());
+    #[cfg(windows)]
+    let drag_active = crate::drop_catcher::is_external_file_drag_active();
+    #[cfg(not(windows))]
+    let drag_active = false;
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
     let (_, stage_size) = stage_physical_bounds(metrics);
     let canvas_w = even_px((prev_logical.0.max(next_w) + CANVAS_PAD_X_LOGICAL) * metrics.scale)
@@ -746,11 +761,11 @@ pub async fn prepare_island_transition(
                 if !is_dormant_mode(mode) {
                     crate::windows::set_webview_memory_low(&target, false);
                 }
-                let vis_res = if !matches!(mode, Mode::Hidden) && !user_hidden {
+                let vis_res = if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
                     crate::windows::set_island_window_visible_raw(
                         &target,
                         true,
-                        fs_active || should_focus || !matches!(mode, Mode::Idle),
+                        !drag_active && fs_active,
                     )
                 } else {
                     Ok(())
@@ -891,6 +906,13 @@ pub async fn set_island_mode(
         + 1;
     let fs_active = app.state::<FullscreenActive>().0.load(Ordering::Relaxed);
     let user_hidden = app.state::<UserHidden>().0.load(Ordering::Relaxed);
+    let overlay_active = app
+        .try_state::<crate::capture::CaptureState>()
+        .is_some_and(|c| c.is_overlay_active());
+    #[cfg(windows)]
+    let drag_active = crate::drop_catcher::is_external_file_drag_active();
+    #[cfg(not(windows))]
+    let drag_active = false;
 
     let (send, receive) = tokio::sync::oneshot::channel();
     let target = window.clone();
@@ -902,11 +924,11 @@ pub async fn set_island_mode(
             }
             #[cfg(windows)]
             let result = {
-                let vis_res = if !matches!(mode, Mode::Hidden) && !user_hidden {
+                let vis_res = if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
                     crate::windows::set_island_window_visible_raw(
                         &target,
                         true,
-                        fs_active || expanded,
+                        !drag_active && fs_active,
                     )
                 } else {
                     Ok(())

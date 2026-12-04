@@ -745,9 +745,12 @@ export function App() {
             openedForDragRef.current = true;
           }
           openedByHoverRef.current = false;
+          const needExpand = requestedMode.current !== "expanded" || panelRef.current !== "files";
           panelRef.current = "files";
           setPanel("files");
-          void changeMode("expanded", { focus: false, panelOverride: "files" });
+          if (needExpand) {
+            void changeMode("expanded", { focus: false, panelOverride: "files" });
+          }
         } else if (payload.kind === "over") {
           clearTimeout(dragLeaveTimer.current);
           setFileDragOver(true);

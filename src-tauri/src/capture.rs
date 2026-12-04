@@ -10,7 +10,10 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -51,6 +54,7 @@ pub struct OverlayPayload {
     pub preview_data_url: String,
     pub virtual_width: u32,
     pub virtual_height: u32,
+    pub notch_center_ratio: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -74,6 +78,7 @@ struct OverlaySession {
     mic_device: String,
     image: RgbaImage,
     preview_data_url: String,
+    notch_center_ratio: f64,
 }
 
 struct ActiveSegment {
@@ -101,6 +106,7 @@ struct RecordingSession {
 
 pub struct CaptureState {
     overlay: Mutex<Option<OverlaySession>>,
+    overlay_active: AtomicBool,
     recording: Arc<Mutex<Option<RecordingSession>>>,
 }
 
@@ -108,6 +114,7 @@ impl Default for CaptureState {
     fn default() -> Self {
         Self {
             overlay: Mutex::new(None),
+            overlay_active: AtomicBool::new(false),
             recording: Arc::new(Mutex::new(None)),
         }
     }
@@ -115,8 +122,16 @@ impl Default for CaptureState {
 
 impl CaptureState {
     pub fn is_overlay_active(&self) -> bool {
-        self.overlay.lock().unwrap().is_some()
+        self.overlay_active.load(Ordering::SeqCst) || self.overlay.lock().unwrap().is_some()
     }
+}
+
+pub(crate) fn compute_notch_center_ratio(vx: i32, vw: i32, mx: i32, mw: i32) -> f64 {
+    if vw <= 0 || mw <= 0 {
+        return 0.5;
+    }
+    let center_x = mx as f64 + (mw as f64) * 0.5;
+    ((center_x - vx as f64) / vw as f64).clamp(0.05, 0.95)
 }
 
 pub(crate) fn local_timestamp() -> String {
@@ -567,11 +582,26 @@ pub async fn begin_screen_overlay(
     #[cfg(not(windows))]
     let (vx, vy, vw, vh) = (0, 0, 0, 0);
 
+    app.state::<CaptureState>()
+        .overlay_active
+        .store(true, Ordering::SeqCst);
+
     let main = app.get_webview_window("main");
     if let Some(m) = &main {
         let _ = m.hide();
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let preferred_monitor = app
+        .state::<crate::preferences::PreferencesState>()
+        .0
+        .lock()
+        .unwrap()
+        .monitor_name
+        .clone();
+    let notch_center_ratio = resolve_monitor_rect(&app, &preferred_monitor)
+        .map(|(mx, _my, mw, _mh)| compute_notch_center_ratio(vx, vw, mx, mw))
+        .unwrap_or(0.5);
 
     let is_color = mode == "color";
     #[cfg(windows)]
@@ -590,6 +620,9 @@ pub async fn begin_screen_overlay(
     let (img, preview_data_url) = match captured {
         Ok(res) => res,
         Err(e) => {
+            app.state::<CaptureState>()
+                .overlay_active
+                .store(false, Ordering::SeqCst);
             if let Some(m) = &main {
                 let _ = crate::island::show_island_window(m);
             }
@@ -604,6 +637,7 @@ pub async fn begin_screen_overlay(
         preview_data_url: preview_data_url.clone(),
         virtual_width: vw as u32,
         virtual_height: vh as u32,
+        notch_center_ratio,
     };
 
     *app.state::<CaptureState>().overlay.lock().unwrap() = Some(OverlaySession {
@@ -617,6 +651,7 @@ pub async fn begin_screen_overlay(
         mic_device,
         image: img,
         preview_data_url,
+        notch_center_ratio,
     });
 
     let overlay = if let Some(existing) = app.get_webview_window("capture-overlay") {
@@ -640,9 +675,25 @@ pub async fn begin_screen_overlay(
     };
 
     #[cfg(windows)]
-    crate::windows::set_window_bounds_raw(&overlay, vx, vy, vw, vh)?;
-    let _ = overlay.show();
-    let _ = overlay.set_focus();
+    {
+        let ov = overlay.clone();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        overlay
+            .run_on_main_thread(move || {
+                let res = crate::windows::set_window_bounds_raw(&ov, vx, vy, vw, vh);
+                if res.is_ok() {
+                    let _ = ov.set_focus();
+                }
+                let _ = send.send(res);
+            })
+            .map_err(|e| e.to_string())?;
+        recv.await.map_err(|e| e.to_string())??;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = overlay.show();
+        let _ = overlay.set_focus();
+    }
     let _ = overlay.emit("overlay-ready", payload);
     Ok(())
 }
@@ -659,10 +710,14 @@ pub fn get_overlay_state(state: tauri::State<'_, CaptureState>) -> Option<Overla
             preview_data_url: o.preview_data_url.clone(),
             virtual_width: o.vw,
             virtual_height: o.vh,
+            notch_center_ratio: o.notch_center_ratio,
         })
 }
 
 fn close_overlay_restore_main(app: &AppHandle) {
+    app.state::<CaptureState>()
+        .overlay_active
+        .store(false, Ordering::SeqCst);
     if let Some(ov) = app.get_webview_window("capture-overlay") {
         let _ = ov.hide();
     }
@@ -1535,5 +1590,19 @@ mod tests {
             &pics,
             &vids
         ));
+    }
+
+    #[test]
+    fn computes_notch_center_ratio_across_resolutions_and_monitors() {
+        // Single monitor at any resolution centers at 0.5.
+        for (w, _h) in [(1366, 768), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let ratio = compute_notch_center_ratio(0, w, 0, w);
+            assert!((ratio - 0.5).abs() < 1e-6);
+        }
+        // Dual monitor (1920x1080 primary on left + 1920x1080 secondary on right):
+        assert!((compute_notch_center_ratio(0, 3840, 0, 1920) - 0.25).abs() < 1e-6);
+        assert!((compute_notch_center_ratio(0, 3840, 1920, 1920) - 0.75).abs() < 1e-6);
+        // Secondary monitor to the left (negative virtual X):
+        assert!((compute_notch_center_ratio(-1920, 3840, 0, 1920) - 0.75).abs() < 1e-6);
     }
 }

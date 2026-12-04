@@ -742,14 +742,14 @@ function LyricalViewport({
       const anchorTop = anchorElem?.offsetTop ?? 0;
       const anchorHeight = anchorElem?.clientHeight ?? 0;
 
+      const activeChanged =
+        activeIdx !== prevStyledActiveIdx || displayIdx !== prevStyledDisplayIdx;
       const sizeOrLayoutChanged =
         !singleLine &&
         (vpWidth !== prevVpWidth ||
           vpHeight !== prevVpHeight ||
-          anchorTop !== prevAnchorTop ||
-          anchorHeight !== prevAnchorHeight);
-      const activeChanged =
-        activeIdx !== prevStyledActiveIdx || displayIdx !== prevStyledDisplayIdx;
+          (!activeChanged &&
+            (anchorTop !== prevAnchorTop || anchorHeight !== prevAnchorHeight)));
 
       if (!hasPositioned || activeChanged || sizeOrLayoutChanged) {
         const shouldSnap = forceInstant || !hasPositioned || sizeOrLayoutChanged || reduceMotion;

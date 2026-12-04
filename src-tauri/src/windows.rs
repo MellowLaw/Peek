@@ -656,7 +656,9 @@ pub fn set_island_window_visible_raw(
     Ok(())
 }
 
-/// Position a window in exact raw physical virtual-desktop coordinates (used by the capture overlay).
+/// Position a frameless topmost overlay in exact raw physical virtual-desktop coordinates
+/// (strip border/frame styles and sync WebView2 controller bounds so zero side gaps appear
+/// on any resolution, DPI scaling factor, or multi-monitor layout).
 pub fn set_window_bounds_raw(
     window: &WebviewWindow,
     x: i32,
@@ -664,19 +666,33 @@ pub fn set_window_bounds_raw(
     width: i32,
     height: i32,
 ) -> Result<(), String> {
+    enforce_frameless_popup(window, true)?;
     let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let w = width.max(1);
+    let h = height.max(1);
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             windows::Win32::Foundation::HWND(handle.0),
             Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
             x,
             y,
-            width,
-            height,
-            windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+            w,
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW
+                | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
     }
+    let _ = window.with_webview(move |wv| unsafe {
+        use windows::Win32::Foundation::RECT;
+        let _ = wv.controller().SetBounds(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        });
+    });
+    Ok(())
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]

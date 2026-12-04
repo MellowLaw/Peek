@@ -51,8 +51,10 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - Automatically hides the notch when a fullscreen game or app is active (`Hide in fullscreen`, on by default in **Settings → Notch → Behavior**) with OS-level window hiding so zero pixels or hit targets remain
-            - Move your mouse up to the top-center edge (`100ms` dwell) to reveal Peek cleanly on top of fullscreen apps and auto-hide straight back when you leave
+            - Restored smooth synced Lyrics scrolling animation while keeping the blank-viewport fix intact
+            - Fixed Explorer file drag-and-drop glitching by preventing main-window topmost z-order fights with the drop catcher
+            - Anchored screenshot & recording overlay controls directly to the notch position and prevented the main notch from popping over the capture overlay
+            - Fixed frameless edge-to-edge capture overlay bounds across any display resolution, DPI scaling factor, or multi-monitor setup
 
             ### How to Download & Install
 
