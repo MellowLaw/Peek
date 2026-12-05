@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AppWindow, Camera, Crop, Monitor, Pipette, ScanText, Video, X } from "lucide-react";
+import {
+  AppWindow,
+  Camera,
+  Crop,
+  Layers,
+  Monitor,
+  Pipette,
+  ScanText,
+  Video,
+  X,
+} from "lucide-react";
 
 type OverlayMode = "region" | "ocr" | "color" | "record-region";
 
@@ -19,6 +29,8 @@ type Rect = { x: number; y: number; w: number; h: number };
 export function CaptureOverlay() {
   const [payload, setPayload] = useState<OverlayPayload | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [stackMode, setStackMode] = useState(false);
+  const [stackCount, setStackCount] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleCtxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -161,6 +173,7 @@ export function CaptureOverlay() {
       dragStartRef.current = null;
       curPosRef.current = null;
       setDragging(false);
+      setStackCount(0);
       setPayload(p);
     });
     const onKey = (e: KeyboardEvent) => {
@@ -236,10 +249,14 @@ export function CaptureOverlay() {
   const hintText = isColor
     ? "Click pixel to sample color · Esc to cancel"
     : isOcr
-      ? "Drag area to copy OCR text · Esc to cancel"
+      ? stackMode
+        ? `Stack OCR (${stackCount}) · Drag areas · Esc when done`
+        : "Drag area to copy OCR text · Esc to cancel"
       : isRecord
         ? "Drag region to record · or choose Window / Display"
-        : "Drag region to capture · or choose Window / Display";
+        : stackMode
+          ? `Stack mode (${stackCount} saved to Files) · Drag multiple areas · Esc when done`
+          : "Drag region to capture · or choose Window / Display";
 
   return (
     <div
@@ -295,12 +312,21 @@ export function CaptureOverlay() {
           window.cancelAnimationFrame(rafRef.current);
           rafRef.current = 0;
         }
+        const keepOpen = stackMode && !isRecord;
         void invoke("complete_overlay_region", {
           xRatio: rect.x / Math.max(1, window.innerWidth),
           yRatio: rect.y / Math.max(1, window.innerHeight),
           wRatio: rect.w / Math.max(1, window.innerWidth),
           hRatio: rect.h / Math.max(1, window.innerHeight),
-        });
+          keepOpen,
+        })
+          .then(() => {
+            if (keepOpen) {
+              setStackCount((c) => c + 1);
+              scheduleDraw();
+            }
+          })
+          .catch(() => {});
       }}
       onPointerCancel={() => {
         dragStartRef.current = null;
@@ -433,9 +459,14 @@ export function CaptureOverlay() {
               type="button"
               className="capbar-btn"
               title={isRecord ? "Record active window" : "Capture active window"}
-              onClick={() =>
-                void invoke("complete_overlay_window", { record: isRecord }).catch(() => {})
-              }
+              onClick={() => {
+                const keepOpen = stackMode && !isRecord;
+                void invoke("complete_overlay_window", { record: isRecord, keepOpen })
+                  .then(() => {
+                    if (keepOpen) setStackCount((c) => c + 1);
+                  })
+                  .catch(() => {});
+              }}
             >
               <AppWindow size={14} />
               <span>Window</span>
@@ -444,15 +475,33 @@ export function CaptureOverlay() {
               type="button"
               className="capbar-btn"
               title={isRecord ? "Record display" : "Capture full display"}
-              onClick={() =>
-                void invoke("complete_overlay_fullscreen", { record: isRecord }).catch(() => {})
-              }
+              onClick={() => {
+                const keepOpen = stackMode && !isRecord;
+                void invoke("complete_overlay_fullscreen", { record: isRecord, keepOpen })
+                  .then(() => {
+                    if (keepOpen) setStackCount((c) => c + 1);
+                  })
+                  .catch(() => {});
+              }}
             >
               <Monitor size={14} />
               <span>Display</span>
             </button>
 
             <span className="capbar-sep" aria-hidden="true" />
+
+            {!isRecord && !isColor && (
+              <button
+                type="button"
+                className={"capbar-btn" + (stackMode ? " active" : "")}
+                title="Stack multiple screenshots into Files without closing"
+                aria-pressed={stackMode}
+                onClick={() => setStackMode((v) => !v)}
+              >
+                <Layers size={14} />
+                <span>{stackCount > 0 ? `Stack (${stackCount})` : "Stack"}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -482,7 +531,10 @@ export function CaptureOverlay() {
               className="capbar-btn icon-only"
               title="Close (Esc)"
               aria-label="Close capture overlay"
-              onClick={() => void invoke("cancel_overlay")}
+              onClick={(e) => {
+                e.stopPropagation();
+                void invoke("cancel_overlay").catch(() => {});
+              }}
             >
               <X size={15} />
             </button>

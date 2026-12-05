@@ -54,10 +54,17 @@ export function CapturePanel() {
     ffmpegAvailable: true,
     mode: "",
   });
-  const [lastResult, setLastResult] = useState<CaptureResult | null>(null);
+  const [results, setResults] = useState<CaptureResult[]>([]);
+  const [selectedIdx, setSelectedIdx] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  const pushResult = (res: CaptureResult) => {
+    setResults((prev) => [res, ...prev].slice(0, 8));
+    setSelectedIdx(0);
+  };
+  const lastResult = results[selectedIdx] ?? results[0] ?? null;
 
   useEffect(() => {
     void invoke<RecordingStatus>("get_recording_status")
@@ -74,7 +81,7 @@ export function CapturePanel() {
       setRecStatus(payload);
     });
     const subRes = listen<CaptureResult>("capture-result", ({ payload }) => {
-      setLastResult(payload);
+      pushResult(payload);
     });
     return () => {
       void subStatus.then((u) => u()).catch(() => {});
@@ -141,7 +148,7 @@ export function CapturePanel() {
 
   async function stopRec() {
     const res = await runCapture(() => invoke<CaptureResult>("stop_recording"));
-    if (res) setLastResult(res);
+    if (res) pushResult(res);
     const next = await invoke<RecordingStatus>("get_recording_status").catch(() => null);
     if (next) setRecStatus(next);
   }
@@ -207,7 +214,7 @@ export function CapturePanel() {
                     monitorName: selectedMonitor,
                     addToShelf,
                   });
-                  setLastResult(res);
+                  pushResult(res);
                 })
               }
             >
@@ -222,7 +229,7 @@ export function CapturePanel() {
               onClick={() =>
                 void runCapture(async () => {
                   const res = await invoke<CaptureResult>("capture_active_window", { addToShelf });
-                  setLastResult(res);
+                  pushResult(res);
                 })
               }
             >
@@ -352,6 +359,30 @@ export function CapturePanel() {
 
       {lastResult && (
         <div className="bento-tile capture-result">
+          {results.length > 1 && (
+            <div className="capture-stack-strip" role="list" aria-label="Recent captures">
+              {results.map((item, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  role="listitem"
+                  className={"capture-stack-chip" + (idx === selectedIdx ? " active" : "")}
+                  onClick={() => setSelectedIdx(idx)}
+                  title={`Capture ${idx + 1}`}
+                >
+                  {item.kind === "image" ? (
+                    <img src={item.thumbnail} alt="" />
+                  ) : item.kind === "color" ? (
+                    <span className="capture-stack-swatch" style={{ background: item.hex }} />
+                  ) : item.kind === "ocr" ? (
+                    <ScanText size={12} />
+                  ) : (
+                    <Video size={12} />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
           {lastResult.kind === "image" && (
             <div className="capture-image-preview">
               <img src={lastResult.thumbnail} alt="Captured screenshot" />

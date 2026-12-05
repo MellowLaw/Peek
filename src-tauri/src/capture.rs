@@ -588,6 +588,18 @@ pub async fn begin_screen_overlay(
 
     let main = app.get_webview_window("main");
     if let Some(m) = &main {
+        #[cfg(windows)]
+        {
+            let m_clone = m.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = m.run_on_main_thread(move || {
+                let _ = crate::windows::set_island_window_visible_raw(&m_clone, false, false);
+                let _ = m_clone.hide();
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+        }
+        #[cfg(not(windows))]
         let _ = m.hide();
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -719,10 +731,25 @@ fn close_overlay_restore_main(app: &AppHandle) {
         .overlay_active
         .store(false, Ordering::SeqCst);
     if let Some(ov) = app.get_webview_window("capture-overlay") {
+        #[cfg(windows)]
+        {
+            let ov_clone = ov.clone();
+            let _ = ov.run_on_main_thread(move || {
+                let _ = crate::windows::set_island_window_visible_raw(&ov_clone, false, false);
+                let _ = ov_clone.hide();
+            });
+        }
+        #[cfg(not(windows))]
         let _ = ov.hide();
     }
     if let Some(m) = app.get_webview_window("main") {
-        let _ = crate::island::show_island_window(&m);
+        let user_hidden = app
+            .state::<crate::island::UserHidden>()
+            .0
+            .load(Ordering::Relaxed);
+        if !user_hidden {
+            let _ = crate::island::show_island_window(&m);
+        }
     }
 }
 
@@ -767,15 +794,45 @@ pub fn switch_overlay_mode(app: AppHandle, mode: String) -> Result<String, Strin
 pub async fn complete_overlay_fullscreen(
     app: AppHandle,
     record: bool,
+    keep_open: Option<bool>,
 ) -> Result<Option<CaptureResult>, String> {
-    let session = app
-        .state::<CaptureState>()
-        .overlay
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "No active capture overlay".to_string())?;
-    close_overlay_restore_main(&app);
+    let keep = keep_open.unwrap_or(false) && !record;
+    let (img, vx, vy, vw, vh, add_to_shelf, include_mic, mic_device) = {
+        let state = app.state::<CaptureState>();
+        let mut guard = state.overlay.lock().unwrap();
+        if keep {
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.image.clone(),
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                true,
+                s.include_mic,
+                s.mic_device.clone(),
+            )
+        } else {
+            let s = guard
+                .take()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.image,
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                s.add_to_shelf,
+                s.include_mic,
+                s.mic_device,
+            )
+        }
+    };
+    if !keep {
+        close_overlay_restore_main(&app);
+    }
 
     let preferred_monitor = app
         .state::<crate::preferences::PreferencesState>()
@@ -796,16 +853,29 @@ pub async fn complete_overlay_fullscreen(
             my,
             even_w,
             even_h,
-            session.include_mic,
-            session.mic_device,
-            session.add_to_shelf,
+            include_mic,
+            mic_device,
+            add_to_shelf,
         )?;
         return Ok(None);
     }
 
-    let (px, py, pw, ph) = crop_virtual_rect(&session, mx, my, mw, mh)?;
-    let cropped = image::imageops::crop_imm(&session.image, px, py, pw, ph).to_image();
-    let res = finalize_screenshot(&app, &cropped, session.add_to_shelf)?;
+    let temp_session = OverlaySession {
+        mode: String::new(),
+        vx,
+        vy,
+        vw,
+        vh,
+        add_to_shelf,
+        include_mic,
+        mic_device,
+        image: img,
+        preview_data_url: String::new(),
+        notch_center_ratio: 0.5,
+    };
+    let (px, py, pw, ph) = crop_virtual_rect(&temp_session, mx, my, mw, mh)?;
+    let cropped = image::imageops::crop_imm(&temp_session.image, px, py, pw, ph).to_image();
+    let res = finalize_screenshot(&app, &cropped, add_to_shelf)?;
     Ok(Some(res))
 }
 
@@ -813,15 +883,45 @@ pub async fn complete_overlay_fullscreen(
 pub async fn complete_overlay_window(
     app: AppHandle,
     record: bool,
+    keep_open: Option<bool>,
 ) -> Result<Option<CaptureResult>, String> {
-    let session = app
-        .state::<CaptureState>()
-        .overlay
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "No active capture overlay".to_string())?;
-    close_overlay_restore_main(&app);
+    let keep = keep_open.unwrap_or(false) && !record;
+    let (img, vx, vy, vw, vh, add_to_shelf, include_mic, mic_device) = {
+        let state = app.state::<CaptureState>();
+        let mut guard = state.overlay.lock().unwrap();
+        if keep {
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.image.clone(),
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                true,
+                s.include_mic,
+                s.mic_device.clone(),
+            )
+        } else {
+            let s = guard
+                .take()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.image,
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                s.add_to_shelf,
+                s.include_mic,
+                s.mic_device,
+            )
+        }
+    };
+    if !keep {
+        close_overlay_restore_main(&app);
+    }
 
     #[cfg(windows)]
     let (wx, wy, ww, wh) = resolve_active_window_rect(&app)?;
@@ -838,16 +938,29 @@ pub async fn complete_overlay_window(
             wy,
             even_w,
             even_h,
-            session.include_mic,
-            session.mic_device,
-            session.add_to_shelf,
+            include_mic,
+            mic_device,
+            add_to_shelf,
         )?;
         return Ok(None);
     }
 
-    let (px, py, pw, ph) = crop_virtual_rect(&session, wx, wy, ww, wh)?;
-    let cropped = image::imageops::crop_imm(&session.image, px, py, pw, ph).to_image();
-    let res = finalize_screenshot(&app, &cropped, session.add_to_shelf)?;
+    let temp_session = OverlaySession {
+        mode: String::new(),
+        vx,
+        vy,
+        vw,
+        vh,
+        add_to_shelf,
+        include_mic,
+        mic_device,
+        image: img,
+        preview_data_url: String::new(),
+        notch_center_ratio: 0.5,
+    };
+    let (px, py, pw, ph) = crop_virtual_rect(&temp_session, wx, wy, ww, wh)?;
+    let cropped = image::imageops::crop_imm(&temp_session.image, px, py, pw, ph).to_image();
+    let res = finalize_screenshot(&app, &cropped, add_to_shelf)?;
     Ok(Some(res))
 }
 
@@ -858,38 +971,71 @@ pub async fn complete_overlay_region(
     y_ratio: f64,
     w_ratio: f64,
     h_ratio: f64,
+    keep_open: Option<bool>,
 ) -> Result<Option<CaptureResult>, String> {
-    let session = app
-        .state::<CaptureState>()
-        .overlay
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(|| "No active capture overlay".to_string())?;
-    close_overlay_restore_main(&app);
+    let keep = keep_open.unwrap_or(false);
+    let (mode, vx, vy, vw, vh, add_to_shelf, include_mic, mic_device, img) = {
+        let state = app.state::<CaptureState>();
+        let mut guard = state.overlay.lock().unwrap();
+        let allow_keep = keep && guard.as_ref().is_some_and(|s| s.mode != "record-region");
+        if allow_keep {
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.mode.clone(),
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                true,
+                s.include_mic,
+                s.mic_device.clone(),
+                s.image.clone(),
+            )
+        } else {
+            let s = guard
+                .take()
+                .ok_or_else(|| "No active capture overlay".to_string())?;
+            (
+                s.mode,
+                s.vx,
+                s.vy,
+                s.vw,
+                s.vh,
+                s.add_to_shelf,
+                s.include_mic,
+                s.mic_device,
+                s.image,
+            )
+        }
+    };
+    let stayed_open = keep && mode != "record-region";
+    if !stayed_open {
+        close_overlay_restore_main(&app);
+    }
 
-    let (px, py, pw, ph) =
-        map_ratio_rect(session.vw, session.vh, x_ratio, y_ratio, w_ratio, h_ratio)?;
+    let (px, py, pw, ph) = map_ratio_rect(vw, vh, x_ratio, y_ratio, w_ratio, h_ratio)?;
 
-    if session.mode == "record-region" {
+    if mode == "record-region" {
         let even_w = (pw & !1).max(16);
         let even_h = (ph & !1).max(16);
         start_recording_rect(
             &app,
             "region",
-            session.vx + px as i32,
-            session.vy + py as i32,
+            vx + px as i32,
+            vy + py as i32,
             even_w,
             even_h,
-            session.include_mic,
-            session.mic_device,
-            session.add_to_shelf,
+            include_mic,
+            mic_device,
+            add_to_shelf,
         )?;
         return Ok(None);
     }
 
-    let cropped = image::imageops::crop_imm(&session.image, px, py, pw, ph).to_image();
-    if session.mode == "ocr" {
+    let cropped = image::imageops::crop_imm(&img, px, py, pw, ph).to_image();
+    if mode == "ocr" {
         let png = encode_png_bytes(&cropped, false)?;
         #[cfg(windows)]
         let text = run_ocr_png(png).await?;
@@ -921,7 +1067,7 @@ pub async fn complete_overlay_region(
         return Ok(Some(res));
     }
 
-    let res = finalize_screenshot(&app, &cropped, session.add_to_shelf)?;
+    let res = finalize_screenshot(&app, &cropped, add_to_shelf)?;
     Ok(Some(res))
 }
 
@@ -1541,7 +1687,7 @@ pub fn get_recording_status(state: tauri::State<'_, CaptureState>) -> RecordingS
 
 pub fn begin_region_from_shortcut(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let _ = begin_screen_overlay(app, "region".into(), false, false, String::new()).await;
+        let _ = begin_screen_overlay(app, "region".into(), true, false, String::new()).await;
     });
 }
 

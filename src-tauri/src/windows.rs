@@ -636,6 +636,7 @@ pub fn set_island_window_visible_raw(
         let is_vis = IsWindowVisible(hwnd).as_bool();
         if visible {
             if !is_vis {
+                set_webview_transparent_bg(window);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             if assert_topmost {
@@ -656,9 +657,9 @@ pub fn set_island_window_visible_raw(
     Ok(())
 }
 
-/// Position a frameless topmost overlay in exact raw physical virtual-desktop coordinates
-/// (strip border/frame styles and sync WebView2 controller bounds so zero side gaps appear
-/// on any resolution, DPI scaling factor, or multi-monitor layout).
+/// Position a frameless opaque topmost overlay in exact raw physical virtual-desktop
+/// coordinates, using obsidian `#080808` WebView2 backing and syncing `SetBounds` to
+/// `GetClientRect` so zero white borders or side gaps appear at any resolution or DPI.
 pub fn set_window_bounds_raw(
     window: &WebviewWindow,
     x: i32,
@@ -666,31 +667,103 @@ pub fn set_window_bounds_raw(
     width: i32,
     height: i32,
 ) -> Result<(), String> {
-    enforce_frameless_popup(window, true)?;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongW, SetWindowLongW, SetWindowPos as WinSetWindowPos,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_SHOWWINDOW, WS_BORDER,
+        WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+        WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    };
+
+    let _ = window.set_background_color(Some(tauri::window::Color(8, 8, 8, 255)));
     let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let win_hwnd = HWND(handle.0);
     let w = width.max(1);
     let h = height.max(1);
+
     unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            windows::Win32::Foundation::HWND(handle.0),
-            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+        let cur_style = GetWindowLongW(win_hwnd, GWL_STYLE) as u32;
+        let strip_style = (WS_CAPTION
+            | WS_THICKFRAME
+            | WS_BORDER
+            | WS_DLGFRAME
+            | WS_SYSMENU
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX)
+            .0;
+        let next_style = (cur_style & !strip_style) | WS_POPUP.0;
+        if next_style != cur_style {
+            SetWindowLongW(win_hwnd, GWL_STYLE, next_style as i32);
+        }
+
+        let cur_ex = GetWindowLongW(win_hwnd, GWL_EXSTYLE) as u32;
+        let strip_ex = (WS_EX_WINDOWEDGE
+            | WS_EX_DLGMODALFRAME
+            | WS_EX_CLIENTEDGE
+            | WS_EX_STATICEDGE
+            | WS_EX_APPWINDOW)
+            .0;
+        let next_ex = (cur_ex & !strip_ex) | WS_EX_TOOLWINDOW.0;
+        if next_ex != cur_ex {
+            SetWindowLongW(win_hwnd, GWL_EXSTYLE, next_ex as i32);
+        }
+
+        let no_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            win_hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_color as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            win_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let _ = SetWindowRgn(handle.0, std::ptr::null_mut(), 1);
+
+        WinSetWindowPos(
+            win_hwnd,
+            Some(HWND_TOPMOST),
             x,
             y,
             w,
             h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW
-                | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+            SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
         .map_err(|e| e.to_string())?;
     }
+
+    let mut client_rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    unsafe {
+        let _ = GetClientRect(win_hwnd, &mut client_rc);
+    }
     let _ = window.with_webview(move |wv| unsafe {
-        use windows::Win32::Foundation::RECT;
-        let _ = wv.controller().SetBounds(RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        });
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
+        };
+        use windows_core::Interface;
+        if let Ok(ctrl2) = wv.controller().cast::<ICoreWebView2Controller2>() {
+            let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: 255,
+                R: 8,
+                G: 8,
+                B: 8,
+            });
+        }
+        let _ = wv.controller().SetBounds(client_rc);
     });
     Ok(())
 }

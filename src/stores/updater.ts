@@ -23,7 +23,7 @@ export type UpdateStateSnapshot = {
 
 const EMPTY_UPDATE: UpdateStateSnapshot = {
   status: "idle",
-  currentVersion: "0.3.5",
+  currentVersion: "0.3.6",
   available: null,
   progressPercent: null,
   downloadedBytes: 0,

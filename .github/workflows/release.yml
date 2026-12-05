@@ -51,10 +51,11 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - Restored smooth synced Lyrics scrolling animation while keeping the blank-viewport fix intact
-            - Fixed Explorer file drag-and-drop glitching by preventing main-window topmost z-order fights with the drop catcher
-            - Anchored screenshot & recording overlay controls directly to the notch position and prevented the main notch from popping over the capture overlay
-            - Fixed frameless edge-to-edge capture overlay bounds across any display resolution, DPI scaling factor, or multi-monitor setup
+            - Eliminated Capture Overlay white borders with obsidian `#080808` WebView2 backing and exact `GetClientRect` bounds
+            - Fixed Capture Overlay `X` close button and prevented the main notch/lyrics pill from overlapping the capture bar
+            - Added **Stack** screenshot mode on the capture notch bar (take multiple screenshots back-to-back into **Files** without closing) plus an 8-item Recent Captures strip in the Capture tab
+            - Expanded **Files** for any file type and folders (raised phone QR Receive limit to `2 GB` and added automatic ZIP packaging when QR-sending folders)
+            - Fixed brief black-box flash during notch open/close transitions and ensured reliable topmost reveal in **On hover** mode
 
             ### How to Download & Install
 

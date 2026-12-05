@@ -10,8 +10,8 @@ use crate::preferences::{PreferencesState, SizePreset};
 pub const STAGE_LOGICAL_W: f64 = 620.0;
 pub const STAGE_LOGICAL_H: f64 = 520.0;
 pub const EAR_LOGICAL_PX: f64 = 10.0;
-const CANVAS_PAD_X_LOGICAL: f64 = 64.0;
-const CANVAS_PAD_Y_LOGICAL: f64 = 32.0;
+const CANVAS_PAD_X_LOGICAL: f64 = 28.0;
+const CANVAS_PAD_Y_LOGICAL: f64 = 12.0;
 
 #[derive(Default)]
 pub struct Transition(AtomicU64);
@@ -142,7 +142,7 @@ fn ear_logical_for(mode: Mode) -> f64 {
 }
 
 fn is_dormant_mode(mode: Mode) -> bool {
-    matches!(mode, Mode::Hidden | Mode::Idle | Mode::CompactBadge)
+    matches!(mode, Mode::Hidden)
 }
 
 fn stage_physical_bounds(metrics: MonitorMetrics) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
@@ -765,7 +765,7 @@ pub async fn prepare_island_transition(
                     crate::windows::set_island_window_visible_raw(
                         &target,
                         true,
-                        !drag_active && fs_active,
+                        !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
                     )
                 } else {
                     Ok(())
@@ -779,9 +779,9 @@ pub async fn prepare_island_transition(
                             canvas_w,
                             canvas_h,
                             metrics.scale,
-                            0.0,
+                            mode_corner_radius(mode).max(16.0),
                             0,
-                            false,
+                            true,
                         )
                     })
             };
@@ -928,7 +928,7 @@ pub async fn set_island_mode(
                     crate::windows::set_island_window_visible_raw(
                         &target,
                         true,
-                        !drag_active && fs_active,
+                        !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
                     )
                 } else {
                     Ok(())
@@ -1003,10 +1003,10 @@ mod tests {
     }
 
     #[test]
-    fn dormant_mode_only_throttles_idle_hidden_and_compact_badge() {
+    fn dormant_mode_only_throttles_hidden_state() {
         assert!(is_dormant_mode(Mode::Hidden));
-        assert!(is_dormant_mode(Mode::Idle));
-        assert!(is_dormant_mode(Mode::CompactBadge));
+        assert!(!is_dormant_mode(Mode::Idle));
+        assert!(!is_dormant_mode(Mode::CompactBadge));
         assert!(!is_dormant_mode(Mode::Lyrics));
         assert!(!is_dormant_mode(Mode::Preview));
         assert!(!is_dormant_mode(Mode::Activity));

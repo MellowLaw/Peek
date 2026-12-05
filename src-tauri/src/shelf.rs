@@ -25,7 +25,7 @@ use crate::preferences::write_json_atomic;
 const SHELF_FILE: &str = "shelf.json";
 const MAX_THUMBNAIL_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_SHELF_ITEMS: usize = 200;
-const MAX_RECEIVE_BYTES: u64 = 250 * 1024 * 1024;
+const MAX_RECEIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1948,10 +1948,24 @@ pub async fn start_qr_transfer(
             .cloned()
             .ok_or_else(|| "Shelf item not found".to_string())?
     };
-    let file_path = PathBuf::from(&entry.path);
-    if !file_path.is_file() {
-        return Err("QR transfer requires an existing single file".into());
-    }
+    let raw_path = PathBuf::from(&entry.path);
+    let (file_path, display_name) = if raw_path.is_file() {
+        (raw_path, entry.name.clone())
+    } else if raw_path.is_dir() {
+        let zip_name = format!("{}.zip", sanitize_upload_filename(&entry.name));
+        let zip_path = std::env::temp_dir().join(format!(
+            "peek-qr-{}-{zip_name}",
+            crate::capture::local_timestamp()
+        ));
+        let src_dir = raw_path.clone();
+        let dst_zip = zip_path.clone();
+        tokio::task::spawn_blocking(move || create_zip_from_paths(&[src_dir], &dst_zip))
+            .await
+            .map_err(|e| e.to_string())??;
+        (zip_path, zip_name)
+    } else {
+        return Err("QR transfer requires an existing file or folder".into());
+    };
 
     let listener = TcpListener::bind("0.0.0.0:0")
         .await
@@ -1963,8 +1977,7 @@ pub async fn start_qr_transfer(
     #[cfg(not(windows))]
     let token = "localtoken".to_string();
 
-    let safe_name: String = entry
-        .name
+    let safe_name: String = display_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -1979,7 +1992,7 @@ pub async fn start_qr_transfer(
     let qr_data_url = render_qr_data_url(&url)?;
 
     let info = QrTransferInfo {
-        file_name: entry.name.clone(),
+        file_name: display_name.clone(),
         url,
         qr_data_url,
         expires_in_seconds: 300,
@@ -2173,33 +2186,37 @@ pub async fn start_qr_send_files(
         guard.entries.clone()
     };
 
-    let selected: Vec<(PathBuf, String, u64)> = if ids.is_empty() {
+    let selected_entries: Vec<ShelfEntry> = if ids.is_empty() {
         entries
-            .into_iter()
-            .filter_map(|e| {
-                let pb = PathBuf::from(&e.path);
-                if pb.is_file() {
-                    let sz = fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
-                    Some((pb, e.name, sz))
-                } else {
-                    None
-                }
-            })
-            .collect()
     } else {
         ids.iter()
-            .filter_map(|id| entries.iter().find(|e| &e.id == id))
-            .filter_map(|e| {
-                let pb = PathBuf::from(&e.path);
-                if pb.is_file() {
-                    let sz = fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
-                    Some((pb, e.name.clone(), sz))
-                } else {
-                    None
-                }
-            })
+            .filter_map(|id| entries.iter().find(|e| &e.id == id).cloned())
             .collect()
     };
+
+    let mut selected: Vec<(PathBuf, String, u64)> = Vec::new();
+    for e in selected_entries {
+        let pb = PathBuf::from(&e.path);
+        if pb.is_file() {
+            let sz = fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
+            selected.push((pb, e.name, sz));
+        } else if pb.is_dir() {
+            let zip_name = format!("{}.zip", sanitize_upload_filename(&e.name));
+            let zip_path = std::env::temp_dir().join(format!(
+                "peek-qr-{}-{zip_name}",
+                crate::capture::local_timestamp()
+            ));
+            let src_dir = pb.clone();
+            let dst_zip = zip_path.clone();
+            if tokio::task::spawn_blocking(move || create_zip_from_paths(&[src_dir], &dst_zip))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let sz = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+                selected.push((zip_path, zip_name, sz));
+            }
+        }
+    }
 
     if selected.is_empty() {
         return Err("Stage or pick at least one file to send".into());

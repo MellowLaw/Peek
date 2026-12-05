@@ -224,12 +224,12 @@ export function FilesPanel({
       await stopQr();
       return;
     }
-    let sendIds = items.filter((i) => i.exists && !i.isDir).map((i) => i.id);
+    let sendIds = items.filter((i) => i.exists).map((i) => i.id);
     if (sendIds.length === 0) {
       const next = await runAction(() => invoke<ShelfItem[]>("pick_shelf_files"));
       if (!next) return;
       setItems(next);
-      sendIds = next.filter((i) => i.exists && !i.isDir).map((i) => i.id);
+      sendIds = next.filter((i) => i.exists).map((i) => i.id);
       if (sendIds.length === 0) return;
     }
     const info = await runAction(() =>
@@ -599,17 +599,15 @@ export function FilesPanel({
                             <Archive size={11} />
                           </button>
                         )}
-                        {!item.isDir && (
-                          <button
-                            type="button"
-                            className="shelf-act-btn"
-                            title="QR phone transfer"
-                            aria-label="QR phone transfer"
-                            onClick={() => void startQr(item.id)}
-                          >
-                            <QrCode size={11} />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className="shelf-act-btn"
+                          title={item.isDir ? "Send folder as ZIP via QR" : "QR phone transfer"}
+                          aria-label="QR phone transfer"
+                          onClick={() => void startQr(item.id)}
+                        >
+                          <QrCode size={11} />
+                        </button>
                       </>
                     )}
                     <button
