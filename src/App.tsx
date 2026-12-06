@@ -305,6 +305,7 @@ export function App() {
   const autoCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const dragLeaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const settleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const revealRafRef = useRef<number>(0);
 
   const openedForDragRef = useRef(false);
   const openedByHoverRef = useRef(false);
@@ -382,6 +383,10 @@ export function App() {
         clearTimeout(autoCloseTimer.current);
       }
       clearTimeout(settleTimer.current);
+      if (revealRafRef.current) {
+        cancelAnimationFrame(revealRafRef.current);
+        revealRafRef.current = 0;
+      }
 
       const prevMode = requestedMode.current;
       const prefsSnapshot = usePreferences.getState().preferences;
@@ -417,13 +422,17 @@ export function App() {
       setHiddenSettled(false);
 
       try {
-        const token = await invoke<number>("prepare_island_transition", {
-          mode: next,
-          targetWidth: nextDims.width,
-          targetHeight: nextDims.height,
-          focus: opts?.focus ?? true,
-        });
+        const prepared = await invoke<{ token: number; deferRegion: boolean }>(
+          "prepare_island_transition",
+          {
+            mode: next,
+            targetWidth: nextDims.width,
+            targetHeight: nextDims.height,
+            focus: opts?.focus ?? true,
+          },
+        );
         if (version !== requestVersion.current) return;
+        const { token, deferRegion } = prepared;
         activeTransitionRef.current = {
           token,
           mode: next,
@@ -434,8 +443,25 @@ export function App() {
         setMode(next);
         setError("");
 
+        if (deferRegion) {
+          // Wait two painted animation frames after waking from SW_HIDE (e.g. exiting fullscreen)
+          // so WebView2 commits a transparent frame before unmasking the HWND region.
+          revealRafRef.current = requestAnimationFrame(() => {
+            revealRafRef.current = requestAnimationFrame(() => {
+              revealRafRef.current = 0;
+              if (version !== requestVersion.current) return;
+              void invoke("reveal_island_region", {
+                mode: next,
+                targetWidth: nextDims.width,
+                targetHeight: nextDims.height,
+                token,
+              }).catch(() => {});
+            });
+          });
+        }
+
         const sameSize = prevDims.width === nextDims.width && prevDims.height === nextDims.height;
-        const safetyDelay = !animate || sameSize ? 24 : 420;
+        const safetyDelay = !animate || sameSize ? (deferRegion ? 90 : 24) : 420;
         settleTimer.current = setTimeout(() => {
           settleActiveTransition();
         }, safetyDelay);
@@ -536,6 +562,10 @@ export function App() {
       clearTimeout(autoCloseTimer.current);
       clearTimeout(dragLeaveTimer.current);
       clearTimeout(settleTimer.current);
+      if (revealRafRef.current) {
+        cancelAnimationFrame(revealRafRef.current);
+        revealRafRef.current = 0;
+      }
     };
   }, []);
 

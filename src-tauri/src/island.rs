@@ -16,6 +16,13 @@ const CANVAS_PAD_Y_LOGICAL: f64 = 12.0;
 #[derive(Default)]
 pub struct Transition(AtomicU64);
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareTransitionResult {
+    pub token: u64,
+    pub defer_region: bool,
+}
+
 pub struct CurrentMode(pub Mutex<Mode>);
 
 impl Default for CurrentMode {
@@ -141,8 +148,15 @@ fn ear_logical_for(mode: Mode) -> f64 {
     }
 }
 
-fn is_dormant_mode(mode: Mode) -> bool {
-    matches!(mode, Mode::Hidden)
+fn transition_span(mode: Mode, prev_logical: (f64, f64), next_logical: (f64, f64)) -> (f64, f64) {
+    if matches!(mode, Mode::Hidden) {
+        prev_logical
+    } else {
+        (
+            prev_logical.0.max(next_logical.0),
+            prev_logical.1.max(next_logical.1),
+        )
+    }
 }
 
 fn stage_physical_bounds(metrics: MonitorMetrics) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
@@ -295,9 +309,6 @@ pub fn initialize(
     {
         crate::windows::anchor_island_stage(window, pos, stage_size)?;
         crate::windows::set_webview_transparent_bg(window);
-        if !always_visible {
-            crate::windows::set_webview_memory_low(window, true);
-        }
     }
     #[cfg(not(windows))]
     {
@@ -691,6 +702,8 @@ pub fn list_monitors(window: WebviewWindow) -> Result<Vec<MonitorInfo>, String> 
 
 /// Phase 1 of GPU-driven spring transition: unmask a centered region covering both previous
 /// and target notch dimensions inside Peek's fixed HWND stage (zero `SetWindowPos`, zero resize stutter).
+/// When waking from `SW_HIDE` (e.g. exiting fullscreen), keeps the HWND region at 0x0 and returns
+/// `defer_region: true` so the frontend can unmask only after React + WebView2 have painted a frame.
 #[tauri::command]
 pub async fn prepare_island_transition(
     window: WebviewWindow,
@@ -698,7 +711,7 @@ pub async fn prepare_island_transition(
     target_width: Option<f64>,
     target_height: Option<f64>,
     focus: Option<bool>,
-) -> Result<u64, String> {
+) -> Result<PrepareTransitionResult, String> {
     let app = window.app_handle().clone();
     let (preferred_monitor, preset) = {
         let prefs_state = app.state::<PreferencesState>();
@@ -742,10 +755,9 @@ pub async fn prepare_island_transition(
     let drag_active = false;
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
     let (_, stage_size) = stage_physical_bounds(metrics);
-    let canvas_w = even_px((prev_logical.0.max(next_w) + CANVAS_PAD_X_LOGICAL) * metrics.scale)
-        .min(stage_size.width);
-    let canvas_h = (((prev_logical.1.max(next_h) + CANVAS_PAD_Y_LOGICAL) * metrics.scale).round()
-        as u32)
+    let (span_w, span_h) = transition_span(mode, prev_logical, (next_w, next_h));
+    let canvas_w = even_px((span_w + CANVAS_PAD_X_LOGICAL) * metrics.scale).min(stage_size.width);
+    let canvas_h = (((span_h + CANVAS_PAD_Y_LOGICAL) * metrics.scale).round() as u32)
         .clamp(2, stage_size.height);
 
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -753,52 +765,115 @@ pub async fn prepare_island_transition(
     window
         .run_on_main_thread(move || {
             if target.state::<Transition>().0.load(Ordering::SeqCst) != token {
-                let _ = send.send(Ok(token));
+                let _ = send.send(Ok(PrepareTransitionResult {
+                    token,
+                    defer_region: false,
+                }));
                 return;
             }
             #[cfg(windows)]
-            let res = {
-                if !is_dormant_mode(mode) {
-                    crate::windows::set_webview_memory_low(&target, false);
-                }
-                let vis_res = if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
-                    crate::windows::set_island_window_visible_raw(
-                        &target,
-                        true,
-                        !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
-                    )
-                } else {
-                    Ok(())
-                };
-                vis_res
-                    .and_then(|_| crate::windows::enforce_frameless_popup(&target, should_focus))
-                    .and_then(|_| {
-                        crate::windows::set_island_region(
+            let res: Result<bool, String> = (|| {
+                let woke_from_hidden =
+                    if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
+                        crate::windows::set_island_window_visible_raw(
                             &target,
-                            stage_size.width,
-                            canvas_w,
-                            canvas_h,
-                            metrics.scale,
-                            mode_corner_radius(mode).max(16.0),
-                            0,
                             true,
-                        )
-                    })
-            };
+                            !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
+                        )?
+                    } else {
+                        false
+                    };
+                crate::windows::enforce_frameless_popup(&target, should_focus)?;
+                if !woke_from_hidden {
+                    crate::windows::set_island_region(
+                        &target,
+                        stage_size.width,
+                        canvas_w,
+                        canvas_h,
+                        metrics.scale,
+                        mode_corner_radius(mode).max(16.0),
+                        0,
+                        true,
+                    )?;
+                }
+                Ok(woke_from_hidden)
+            })();
             #[cfg(not(windows))]
-            let res = {
+            let res: Result<bool, String> = {
                 let _ = (stage_size, canvas_w, canvas_h);
                 target
                     .set_focusable(should_focus)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                Ok(false)
             };
 
-            let res = res.and_then(|_| {
+            let res = res.and_then(|defer_region| {
                 if should_focus {
                     target.set_focus().map_err(|error| error.to_string())?;
                 }
-                Ok(token)
+                Ok(PrepareTransitionResult {
+                    token,
+                    defer_region,
+                })
             });
+            let _ = send.send(res);
+        })
+        .map_err(|error| error.to_string())?;
+
+    receive.await.map_err(|error| error.to_string())?
+}
+
+/// Phase 1b: Unmask the HWND region after React + WebView2 have committed a painted transparent
+/// frame following a wake-up from `SW_HIDE` (prevents any unpainted black box flash).
+#[tauri::command]
+pub async fn reveal_island_region(
+    window: WebviewWindow,
+    mode: Mode,
+    target_width: Option<f64>,
+    target_height: Option<f64>,
+    token: u64,
+) -> Result<bool, String> {
+    if matches!(mode, Mode::Hidden) {
+        return Ok(false);
+    }
+    let app = window.app_handle().clone();
+    let (preferred_monitor, preset) = {
+        let prefs_state = app.state::<PreferencesState>();
+        let prefs = prefs_state.0.lock().unwrap();
+        (prefs.monitor_name.clone(), prefs.size_preset)
+    };
+    let metrics = monitor_metrics(&window, &preferred_monitor)?;
+    let (_, stage_size) = stage_physical_bounds(metrics);
+    let (next_w, next_h) = resolve_logical_size(mode, preset, target_width, target_height);
+    let canvas_w = even_px((next_w + CANVAS_PAD_X_LOGICAL) * metrics.scale).min(stage_size.width);
+    let canvas_h = (((next_h + CANVAS_PAD_Y_LOGICAL) * metrics.scale).round() as u32)
+        .clamp(2, stage_size.height);
+
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if target.state::<Transition>().0.load(Ordering::SeqCst) != token {
+                let _ = send.send(Ok(false));
+                return;
+            }
+            #[cfg(windows)]
+            let res = crate::windows::set_island_region(
+                &target,
+                stage_size.width,
+                canvas_w,
+                canvas_h,
+                metrics.scale,
+                mode_corner_radius(mode).max(16.0),
+                0,
+                true,
+            )
+            .map(|_| true);
+            #[cfg(not(windows))]
+            let res = {
+                let _ = (stage_size, canvas_w, canvas_h);
+                Ok(true)
+            };
             let _ = send.send(res);
         })
         .map_err(|error| error.to_string())?;
@@ -841,20 +916,15 @@ pub async fn settle_island_transition(
                 return;
             }
             #[cfg(windows)]
-            let res = {
-                let res = crate::windows::enforce_frameless_popup(&target, focusable)
-                    .and_then(|_| apply_settled_region(&target, mode, next_w, next_h, metrics))
-                    .and_then(|_| {
-                        if matches!(mode, Mode::Hidden) && (fs_active || user_hidden) {
+            let res = crate::windows::enforce_frameless_popup(&target, focusable)
+                .and_then(|_| apply_settled_region(&target, mode, next_w, next_h, metrics))
+                .and_then(|_| {
+                    if matches!(mode, Mode::Hidden) && (fs_active || user_hidden) {
+                        let _ =
                             crate::windows::set_island_window_visible_raw(&target, false, false)?;
-                        }
-                        Ok(true)
-                    });
-                if res.is_ok() {
-                    crate::windows::set_webview_memory_low(&target, is_dormant_mode(mode));
-                }
-                res
-            };
+                    }
+                    Ok(true)
+                });
             #[cfg(not(windows))]
             let res = apply_settled_region(&target, mode, next_w, next_h, metrics).and_then(|_| {
                 target
@@ -930,24 +1000,23 @@ pub async fn set_island_mode(
                         true,
                         !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
                     )
+                    .map(|_| ())
                 } else {
                     Ok(())
                 };
-                let res = vis_res
+                vis_res
                     .and_then(|_| crate::windows::enforce_frameless_popup(&target, expanded))
                     .and_then(|_| apply_settled_region(&target, mode, w, h, metrics))
                     .and_then(|_| {
                         if matches!(mode, Mode::Hidden) && (fs_active || user_hidden) {
-                            crate::windows::set_island_window_visible_raw(&target, false, false)?;
+                            let _ = crate::windows::set_island_window_visible_raw(
+                                &target, false, false,
+                            )?;
                         } else if expanded {
                             target.set_focus().map_err(|error| error.to_string())?;
                         }
                         Ok(true)
-                    });
-                if res.is_ok() {
-                    crate::windows::set_webview_memory_low(&target, is_dormant_mode(mode));
-                }
-                res
+                    })
             };
             #[cfg(not(windows))]
             let result = apply_settled_region(&target, mode, w, h, metrics).and_then(|_| {
@@ -1003,14 +1072,10 @@ mod tests {
     }
 
     #[test]
-    fn dormant_mode_only_throttles_hidden_state() {
-        assert!(is_dormant_mode(Mode::Hidden));
-        assert!(!is_dormant_mode(Mode::Idle));
-        assert!(!is_dormant_mode(Mode::CompactBadge));
-        assert!(!is_dormant_mode(Mode::Lyrics));
-        assert!(!is_dormant_mode(Mode::Preview));
-        assert!(!is_dormant_mode(Mode::Activity));
-        assert!(!is_dormant_mode(Mode::Expanded));
-        assert!(!is_dormant_mode(Mode::DragTarget));
+    fn hidden_transition_span_does_not_widen_outgoing_pill() {
+        let span = transition_span(Mode::Hidden, (108.0, 30.0), (220.0, 4.0));
+        assert_eq!(span, (108.0, 30.0));
+        let growing = transition_span(Mode::Expanded, (108.0, 30.0), (504.0, 320.0));
+        assert_eq!(growing, (504.0, 320.0));
     }
 }

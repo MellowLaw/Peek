@@ -51,11 +51,9 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - Shared connection-pooled HTTP client with per-provider `429`/`503` `Retry-After` pacing across all lyrics and artwork requests
-            - Two-pass lyrics metadata cleaning (`clean_title`, `clean_artist`, `version_tags` preserving Live/Acoustic/Remix/Sped Up/etc.) with Pass 2 relaxed matching and instant instrumental track detection & caching
-            - Multi-provider lyrics fallback chain: Local Cache → LRCLIB Pass 1 & 2 → AMLL TTML DB (weekly local index with O(1) lookup & word-sync upgrades) → NetEase Cloud Music (`yrc` word-sync → `lrc` fallback) → plain lyrics
-            - Automatic iTunes online album cover fallback (`600x600bb` `mzstatic.com`) when Spotify/SMTC omits native thumbnails, backed by a 50 MB LRU disk cache, negative miss cache, and generation/dedup guards
-            - Delta artwork IPC (`artworkUnchanged`) so large base64 album covers are only sent to the UI when the cover actually changes
+            - Fixed delayed black box flash when exiting fullscreen mode via paint-gated HWND region reveal (`reveal_island_region` waits for two painted frames after waking from `SW_HIDE`)
+            - Removed WebView2 low-memory GPU tile eviction while hidden so Chromium keeps its transparent compositor surface warm across fullscreen transitions
+            - Prevented outgoing pill region from widening when transitioning into `Hidden` mode
 
             ### How to Download & Install
 

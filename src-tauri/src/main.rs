@@ -214,6 +214,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             island::set_island_mode,
             island::prepare_island_transition,
+            island::reveal_island_region,
             island::settle_island_transition,
             island::focus_island_window,
             island::get_fullscreen_state,

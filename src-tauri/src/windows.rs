@@ -619,11 +619,12 @@ pub fn is_fullscreen_app_on_monitor(
 
 /// Toggle raw Win32 HWND visibility without Tao's style-resetting wrappers, optionally
 /// re-asserting `HWND_TOPMOST` so Peek renders above fullscreen apps on hover reveal.
+/// Returns `Ok(true)` when the HWND transitioned from hidden (`!IsWindowVisible`) to visible.
 pub fn set_island_window_visible_raw(
     window: &WebviewWindow,
     visible: bool,
     assert_topmost: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, SetWindowPos as WinSetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
@@ -632,12 +633,17 @@ pub fn set_island_window_visible_raw(
 
     let handle = window.hwnd().map_err(|error| error.to_string())?;
     let hwnd = HWND(handle.0);
+    let mut woke_from_hidden = false;
     unsafe {
         let is_vis = IsWindowVisible(hwnd).as_bool();
         if visible {
             if !is_vis {
+                // Keep the HWND clipped to 0x0 BEFORE ShowWindow so DWM never composites
+                // an unpainted black swapchain while WebView2 wakes up from SW_HIDE.
+                let _ = clear_island_region(window);
                 set_webview_transparent_bg(window);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                woke_from_hidden = true;
             }
             if assert_topmost {
                 let _ = WinSetWindowPos(
@@ -654,7 +660,7 @@ pub fn set_island_window_visible_raw(
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
-    Ok(())
+    Ok(woke_from_hidden)
 }
 
 /// Position a frameless opaque topmost overlay in exact raw physical virtual-desktop
@@ -844,27 +850,6 @@ pub fn set_webview_transparent_bg(window: &WebviewWindow) {
                 G: 0,
                 B: 0,
             });
-        }
-    });
-}
-
-/// Hint Edge WebView2 to release V8/Blink caches whenever Peek collapses into idle or hidden state.
-pub fn set_webview_memory_low(window: &WebviewWindow, low: bool) {
-    let _ = window.with_webview(move |wv| unsafe {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use windows_core::Interface;
-        if let Ok(core) = wv.controller().CoreWebView2() {
-            if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                let level = if low {
-                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                } else {
-                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                };
-                let _ = wv19.SetMemoryUsageTargetLevel(level);
-            }
         }
     });
 }
