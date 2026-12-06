@@ -25,6 +25,7 @@ export type Track = {
   artist: string;
   album: string;
   artwork: string | null;
+  artworkUnchanged?: boolean;
   playing: boolean;
   canPlayPause: boolean;
   canPrevious: boolean;
@@ -51,6 +52,7 @@ export type LyricalSnapshot =
   | { status: "disabled" }
   | { status: "offline" }
   | { status: "loading" }
+  | { status: "instrumental" }
   | { status: "mismatch"; reason: string }
   | { status: "noLyrics"; reason: string }
   | { status: "plain"; lines: string[] }
@@ -401,7 +403,22 @@ export function useMedia(active: boolean): MediaSnapshot {
     }
     let disposed = false;
     const subscription = listen<MediaSnapshot>("media-update", ({ payload }) => {
-      if (!disposed) setSnapshot(payload);
+      if (!disposed) {
+        setSnapshot((prev) => {
+          if (
+            payload.status === "ready" &&
+            payload.track.artworkUnchanged &&
+            prev.status === "ready" &&
+            prev.track.sessionId === payload.track.sessionId
+          ) {
+            return {
+              status: "ready",
+              track: { ...payload.track, artwork: prev.track.artwork },
+            };
+          }
+          return payload;
+        });
+      }
     });
     void subscription
       .then(() => {
@@ -1545,9 +1562,11 @@ function Player({
                 ? "Lyrics off in Settings"
                 : lyrical.status === "offline"
                   ? "Lyrics offline; retrying…"
-                  : lyrical.status === "mismatch" || lyrical.status === "noLyrics"
-                    ? lyrical.reason
-                    : ""}
+                  : lyrical.status === "instrumental"
+                    ? "Instrumental track"
+                    : lyrical.status === "mismatch" || lyrical.status === "noLyrics"
+                      ? lyrical.reason
+                      : ""}
             </span>
           </div>
         )}

@@ -51,11 +51,11 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - Eliminated Capture Overlay white borders with obsidian `#080808` WebView2 backing and exact `GetClientRect` bounds
-            - Fixed Capture Overlay `X` close button and prevented the main notch/lyrics pill from overlapping the capture bar
-            - Added **Stack** screenshot mode on the capture notch bar (take multiple screenshots back-to-back into **Files** without closing) plus an 8-item Recent Captures strip in the Capture tab
-            - Expanded **Files** for any file type and folders (raised phone QR Receive limit to `2 GB` and added automatic ZIP packaging when QR-sending folders)
-            - Fixed brief black-box flash during notch open/close transitions and ensured reliable topmost reveal in **On hover** mode
+            - Shared connection-pooled HTTP client with per-provider `429`/`503` `Retry-After` pacing across all lyrics and artwork requests
+            - Two-pass lyrics metadata cleaning (`clean_title`, `clean_artist`, `version_tags` preserving Live/Acoustic/Remix/Sped Up/etc.) with Pass 2 relaxed matching and instant instrumental track detection & caching
+            - Multi-provider lyrics fallback chain: Local Cache → LRCLIB Pass 1 & 2 → AMLL TTML DB (weekly local index with O(1) lookup & word-sync upgrades) → NetEase Cloud Music (`yrc` word-sync → `lrc` fallback) → plain lyrics
+            - Automatic iTunes online album cover fallback (`600x600bb` `mzstatic.com`) when Spotify/SMTC omits native thumbnails, backed by a 50 MB LRU disk cache, negative miss cache, and generation/dedup guards
+            - Delta artwork IPC (`artworkUnchanged`) so large base64 album covers are only sent to the UI when the cover actually changes
 
             ### How to Download & Install
 

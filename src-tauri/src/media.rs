@@ -3,6 +3,7 @@ use image::{codecs::jpeg::JpegEncoder, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     future::IntoFuture,
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager, WebviewWindow};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 use windows::{
     Foundation::TypedEventHandler,
     Media::Control::{
@@ -22,12 +23,21 @@ use windows::{
     Storage::Streams::DataReader,
 };
 
+use crate::lyrical::{
+    artist_matches, clean_artist, clean_title, http_get_bytes_capped, paced_provider_get,
+    title_key, url_encode, ProviderId,
+};
+
 const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 const ARTWORK_RETRY_INTERVAL: Duration = Duration::from_millis(700);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ARTWORK_SIZE: usize = 8 * 1024 * 1024;
+const MAX_ONLINE_ARTWORK_BYTES: usize = 3 * 1024 * 1024;
 const MAX_ARTWORK_RETRY_ATTEMPTS: u8 = 6;
-const MAX_CACHED_COVERS: usize = 120;
+const MAX_CACHE_BYTES: u64 = 50 * 1024 * 1024;
+const NEGATIVE_CACHE_MAX_ENTRIES: usize = 256;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_CONCURRENT_ONLINE_FETCHES: usize = 2;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 const WINRT_EPOCH_OFFSET: f64 = 11_644_473_600.0;
 
@@ -56,6 +66,7 @@ struct Track {
     artist: String,
     album: String,
     artwork: Option<String>,
+    artwork_unchanged: bool,
     playing: bool,
     can_play_pause: bool,
     can_previous: bool,
@@ -75,14 +86,89 @@ struct ActiveSession {
     source_id: String,
 }
 
+#[derive(Clone)]
+struct OnlineFallbackGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    negative_cache: Arc<Mutex<HashMap<String, Instant>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl Default for OnlineFallbackGuard {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            negative_cache: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ONLINE_FETCHES)),
+        }
+    }
+}
+
+impl OnlineFallbackGuard {
+    fn is_negatively_cached(&self, key: &str) -> bool {
+        let mut map = self.negative_cache.lock().unwrap();
+        if let Some(&ts) = map.get(key) {
+            if ts.elapsed() < NEGATIVE_CACHE_TTL {
+                return true;
+            }
+            map.remove(key);
+        }
+        false
+    }
+
+    fn record_miss(&self, key: String) {
+        let mut map = self.negative_cache.lock().unwrap();
+        let now = Instant::now();
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < NEGATIVE_CACHE_TTL);
+        if map.len() >= NEGATIVE_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(key, now);
+    }
+
+    fn try_begin(&self, key: &str) -> Option<InFlightRelease> {
+        if self.is_negatively_cached(key) {
+            return None;
+        }
+        let mut set = self.in_flight.lock().unwrap();
+        if !set.insert(key.to_string()) {
+            return None;
+        }
+        Some(InFlightRelease {
+            key: key.to_string(),
+            in_flight: self.in_flight.clone(),
+        })
+    }
+}
+
+struct InFlightRelease {
+    key: String,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for InFlightRelease {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
 struct ArtworkCache {
     key: Option<(String, String, String)>,
     url: Option<String>,
+    rev: u64,
+    generation: u64,
     native_loaded: bool,
     attempts: u8,
     next_retry: Option<Instant>,
     fallback_started: bool,
-    pending_fallback: Arc<Mutex<Option<((String, String, String), String)>>>,
+    pending_fallback: Arc<Mutex<Option<(u64, String)>>>,
 }
 
 impl Default for ArtworkCache {
@@ -90,6 +176,8 @@ impl Default for ArtworkCache {
         Self {
             key: None,
             url: None,
+            rev: 1,
+            generation: 0,
             native_loaded: false,
             attempts: 0,
             next_retry: None,
@@ -216,6 +304,7 @@ pub fn start(window: WebviewWindow) -> MediaState {
         .app_config_dir()
         .ok()
         .map(|d| d.join("artwork_cache"));
+    let online_guard = OnlineFallbackGuard::default();
     tauri::async_runtime::spawn(async move {
         let mut next_id = 0;
         while activity.wait_for(|enabled| *enabled).await.is_ok() {
@@ -228,6 +317,7 @@ pub fn start(window: WebviewWindow) -> MediaState {
                     &worker_preferred,
                     &worker_wake,
                     &cache_dir,
+                    &online_guard,
                     &mut next_id,
                 ) => {}
             }
@@ -339,6 +429,7 @@ async fn monitor(
     preferred_source: &Mutex<String>,
     wake: &Arc<Notify>,
     cache_dir: &Option<PathBuf>,
+    online_guard: &OnlineFallbackGuard,
     next_id: &mut u64,
 ) {
     let manager = loop {
@@ -353,6 +444,7 @@ async fn monitor(
         tokio::time::sleep(REFRESH_INTERVAL).await;
     };
     let mut watched: Option<SessionWatch> = None;
+    let mut last_emitted_artwork: Option<(u64, u64)> = None;
 
     loop {
         let preferred = preferred_source.lock().unwrap().clone();
@@ -371,13 +463,25 @@ async fn monitor(
                 )
             });
             *current.lock().unwrap() = watched.as_ref().map(|watch| watch.active.clone());
+            last_emitted_artwork = None;
         }
         let snapshot = match &mut watched {
             Some(watch) => {
-                let track = read_track(watch, sessions, cache_dir, wake).await;
+                let track = read_track(
+                    watch,
+                    sessions,
+                    cache_dir,
+                    online_guard,
+                    wake,
+                    &mut last_emitted_artwork,
+                )
+                .await;
                 Snapshot::Ready { track }
             }
-            None => Snapshot::Empty,
+            None => {
+                last_emitted_artwork = None;
+                Snapshot::Empty
+            }
         };
         let _ = window.emit("media-update", snapshot);
         let wait_dur = match &watched {
@@ -399,7 +503,9 @@ async fn read_track(
     watch: &mut SessionWatch,
     sessions: Vec<MediaSessionSummary>,
     cache_dir: &Option<PathBuf>,
+    online_guard: &OnlineFallbackGuard,
     wake: &Arc<Notify>,
+    last_emitted_artwork: &mut Option<(u64, u64)>,
 ) -> Track {
     let session = &watch.active.session;
     let properties = if let Ok(request) = session.TryGetMediaPropertiesAsync() {
@@ -429,19 +535,22 @@ async fn read_track(
             .as_deref()
             .and_then(|dir| load_cached_artwork(dir, &title, &artist, &album));
         *watch.artwork.pending_fallback.lock().unwrap() = None;
-        watch.artwork.key = Some(key.clone());
+        watch.artwork.key = Some(key);
         watch.artwork.url = cached;
+        watch.artwork.generation = watch.artwork.generation.wrapping_add(1);
+        watch.artwork.rev = watch.artwork.rev.wrapping_add(1);
         watch.artwork.native_loaded = false;
         watch.artwork.attempts = 0;
         watch.artwork.next_retry = Some(Instant::now());
         watch.artwork.fallback_started = false;
     }
 
-    if watch.artwork.url.is_none() {
+    if !watch.artwork.native_loaded {
         let pending = watch.artwork.pending_fallback.lock().unwrap().take();
-        if let Some((fb_key, fb_url)) = pending {
-            if fb_key == key {
+        if let Some((fb_gen, fb_url)) = pending {
+            if fb_gen == watch.artwork.generation && watch.artwork.url.is_none() {
                 watch.artwork.url = Some(fb_url);
+                watch.artwork.rev = watch.artwork.rev.wrapping_add(1);
             }
         }
     }
@@ -466,37 +575,48 @@ async fn read_track(
                 if let (Some(dir), Some(jpg)) = (cache_dir.as_deref(), jpg_opt.as_ref()) {
                     save_cached_artwork(dir, &title, &artist, &album, jpg);
                 }
-                watch.artwork.url = Some(data_url);
+                if watch.artwork.url.as_deref() != Some(data_url.as_str()) {
+                    watch.artwork.url = Some(data_url);
+                    watch.artwork.rev = watch.artwork.rev.wrapping_add(1);
+                }
                 watch.artwork.native_loaded = true;
             }
         }
     }
 
     if watch.artwork.url.is_none()
-        && watch.artwork.attempts >= 2
+        && !watch.artwork.native_loaded
         && !watch.artwork.fallback_started
         && !title.trim().is_empty()
     {
         watch.artwork.fallback_started = true;
-        let slot = watch.artwork.pending_fallback.clone();
-        let wake_ref = wake.clone();
-        let dir_clone = cache_dir.clone();
-        let fb_key = key;
-        let t = title.clone();
-        let a = artist.clone();
-        let al = album.clone();
-        tauri::async_runtime::spawn(async move {
-            let fetched = tokio::task::spawn_blocking(move || {
-                fetch_itunes_artwork(&t, &a, &al, dir_clone.as_deref())
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(data_url) = fetched {
-                *slot.lock().unwrap() = Some((fb_key, data_url));
-                wake_ref.notify_one();
+        if let Some(cache_key) = artwork_cache_filename(&title, &artist, &album) {
+            if let Some(release) = online_guard.try_begin(&cache_key) {
+                let slot = watch.artwork.pending_fallback.clone();
+                let wake_ref = wake.clone();
+                let dir_clone = cache_dir.clone();
+                let guard_clone = online_guard.clone();
+                let gen_id = watch.artwork.generation;
+                let t = title.clone();
+                let a = artist.clone();
+                let al = album.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _release = release;
+                    let Ok(_permit) = guard_clone.semaphore.clone().acquire_owned().await else {
+                        return;
+                    };
+                    match fetch_itunes_artwork(&t, &a, &al, dir_clone.as_deref()).await {
+                        Some(data_url) => {
+                            *slot.lock().unwrap() = Some((gen_id, data_url));
+                            wake_ref.notify_one();
+                        }
+                        None => {
+                            guard_clone.record_miss(cache_key);
+                        }
+                    }
+                });
             }
-        });
+        }
     }
     let info = session.GetPlaybackInfo().ok();
     let playing =
@@ -533,13 +653,23 @@ async fn read_track(
         })
         .unwrap_or_default();
 
+    let current_art_tag = (watch.active.id, watch.artwork.rev);
+    let artwork_unchanged = *last_emitted_artwork == Some(current_art_tag);
+    let artwork_payload = if artwork_unchanged {
+        None
+    } else {
+        *last_emitted_artwork = Some(current_art_tag);
+        watch.artwork.url.clone()
+    };
+
     Track {
         session_id: watch.active.id,
         source_id: watch.active.source_id.clone(),
         title,
         artist,
         album,
-        artwork: watch.artwork.url.clone(),
+        artwork: artwork_payload,
+        artwork_unchanged,
         playing,
         can_play_pause: controls.as_ref().is_some_and(|controls| {
             controls.IsPlayPauseToggleEnabled().unwrap_or(false)
@@ -575,7 +705,7 @@ fn fnv1a_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn artwork_cache_filename(title: &str, artist: &str, album: &str) -> Option<String> {
+fn artwork_cache_filename_raw(title: &str, artist: &str, album: &str) -> Option<String> {
     let a = artist.trim().to_lowercase();
     let al = album.trim().to_lowercase();
     let t = title.trim().to_lowercase();
@@ -586,14 +716,75 @@ fn artwork_cache_filename(title: &str, artist: &str, album: &str) -> Option<Stri
     Some(format!("{}.jpg", fnv1a_hex(&format!("{a}\n{second}"))))
 }
 
-fn load_cached_artwork(dir: &Path, title: &str, artist: &str, album: &str) -> Option<String> {
-    let name = artwork_cache_filename(title, artist, album)?;
-    let path = dir.join(name);
-    let bytes = fs::read(&path).ok()?;
+fn artwork_cache_filename(title: &str, artist: &str, album: &str) -> Option<String> {
+    let a = clean_artist(artist).to_lowercase();
+    let al = album.trim().to_lowercase();
+    let t = clean_title(title, artist).to_lowercase();
+    if t.is_empty() && a.is_empty() && al.is_empty() {
+        return None;
+    }
+    let second = if !al.is_empty() { al } else { t };
+    Some(format!("{}.jpg", fnv1a_hex(&format!("{a}\n{second}"))))
+}
+
+fn read_valid_jpeg_data_url(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
     if bytes.len() < 4 || &bytes[..3] != b"\xFF\xD8\xFF" {
         return None;
     }
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(SystemTime::now()));
     Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+}
+
+fn load_cached_artwork(dir: &Path, title: &str, artist: &str, album: &str) -> Option<String> {
+    if let Some(name) = artwork_cache_filename(title, artist, album) {
+        if let Some(url) = read_valid_jpeg_data_url(&dir.join(name)) {
+            return Some(url);
+        }
+    }
+    if let Some(legacy_name) = artwork_cache_filename_raw(title, artist, album) {
+        if let Some(url) = read_valid_jpeg_data_url(&dir.join(legacy_name)) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn prune_artwork_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("jpg") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mtime = meta.modified().ok().unwrap_or(UNIX_EPOCH);
+            Some((p, mtime, meta.len()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, t, _)| *t);
+    for (p, _, sz) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if keep.is_some_and(|k| k == p.as_path()) {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(sz);
+        }
+    }
 }
 
 fn save_cached_artwork(dir: &Path, title: &str, artist: &str, album: &str, jpeg_bytes: &[u8]) {
@@ -610,26 +801,7 @@ fn save_cached_artwork(dir: &Path, title: &str, artist: &str, album: &str, jpeg_
     }
     let _ = fs::remove_file(&tmp);
 
-    if let Ok(entries) = fs::read_dir(dir) {
-        let mut files: Vec<(PathBuf, SystemTime)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("jpg") {
-                    return None;
-                }
-                let mtime = e.metadata().ok()?.modified().ok()?;
-                Some((p, mtime))
-            })
-            .collect();
-        if files.len() > MAX_CACHED_COVERS {
-            files.sort_by_key(|(_, t)| *t);
-            let remove_count = files.len() - MAX_CACHED_COVERS;
-            for (p, _) in files.into_iter().take(remove_count) {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
+    prune_artwork_cache(dir, MAX_CACHE_BYTES, Some(&target));
 }
 
 fn detect_magic_mime(raw: &[u8]) -> Option<&'static str> {
@@ -686,11 +858,27 @@ fn norm_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn pick_itunes_artwork_url(body: &[u8], title: &str, artist: &str) -> Option<String> {
+fn upgrade_mzstatic_resolution(url: &str) -> String {
+    if url.contains("100x100bb") {
+        url.replace("100x100bb", "600x600bb")
+    } else if url.contains("60x60bb") {
+        url.replace("60x60bb", "600x600bb")
+    } else {
+        url.replace("100x100", "600x600")
+    }
+}
+
+fn pick_itunes_artwork_url(body: &[u8], title: &str, artist: &str, album: &str) -> Option<String> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let results = v.get("results")?.as_array()?;
-    let title_words = norm_words(title);
-    let artist_words = norm_words(artist);
+
+    let cleaned_t = clean_title(title, artist);
+    let cleaned_a = clean_artist(artist);
+    let target_title_raw = title_key(title);
+    let target_title_clean = title_key(&cleaned_t);
+    let target_album = title_key(album);
+    let title_words = norm_words(&cleaned_t);
+    let artist_words = norm_words(&cleaned_a);
 
     let mut best_url: Option<String> = None;
     let mut best_score: i32 = i32::MIN;
@@ -700,42 +888,67 @@ fn pick_itunes_artwork_url(body: &[u8], title: &str, artist: &str) -> Option<Str
             .or_else(|| item.get("artworkUrl60"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if url.is_empty() {
+        if url.is_empty() || parse_https_mzstatic_url(url).is_none() {
             continue;
         }
-        let item_title = norm_words(item.get("trackName").and_then(Value::as_str).unwrap_or(""));
-        let item_artist = norm_words(item.get("artistName").and_then(Value::as_str).unwrap_or(""));
+        let item_title_raw = item.get("trackName").and_then(Value::as_str).unwrap_or("");
+        let item_artist_raw = item.get("artistName").and_then(Value::as_str).unwrap_or("");
+        let item_album_raw = item
+            .get("collectionName")
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
+        // Verify artist match first when we have an artist.
+        let artist_ok = if cleaned_a.is_empty() {
+            true
+        } else {
+            artist_matches(&cleaned_a, item_artist_raw) || artist_matches(artist, item_artist_raw)
+        };
+        if !artist_ok {
+            continue;
+        }
+
+        let item_title_key = title_key(item_title_raw);
+        let item_title_clean = title_key(&clean_title(item_title_raw, item_artist_raw));
+        let item_album_key = title_key(item_album_raw);
+
+        let exact_title = (!target_title_raw.is_empty() && item_title_key == target_title_raw)
+            || (!target_title_clean.is_empty() && item_title_clean == target_title_clean);
+        let album_match = !target_album.is_empty()
+            && !item_album_key.is_empty()
+            && (item_album_key == target_album
+                || item_album_key.contains(&target_album)
+                || target_album.contains(&item_album_key));
+
+        let item_title_words = norm_words(&clean_title(item_title_raw, item_artist_raw));
+        let item_artist_words = norm_words(&clean_artist(item_artist_raw));
         let t_hits = title_words
             .iter()
-            .filter(|w| item_title.contains(*w))
+            .filter(|w| item_title_words.contains(*w))
             .count() as i32;
         let a_hits = artist_words
             .iter()
-            .filter(|w| item_artist.contains(*w))
+            .filter(|w| item_artist_words.contains(*w))
             .count() as i32;
-        if !title_words.is_empty() && t_hits == 0 {
+
+        if !exact_title && !album_match && t_hits == 0 {
             continue;
         }
-        if !artist_words.is_empty() && a_hits == 0 {
-            continue;
+
+        let mut score = t_hits * 3 + a_hits * 3;
+        if exact_title {
+            score += 20;
         }
-        let score = t_hits * 3 + a_hits * 3;
+        if album_match {
+            score += 12;
+        }
         if score > best_score {
             best_score = score;
-            best_url = Some(url.to_string());
+            best_url = Some(upgrade_mzstatic_resolution(url));
         }
     }
 
-    best_url.map(|u| {
-        if u.contains("100x100bb") {
-            u.replace("100x100bb", "600x600bb")
-        } else if u.contains("60x60bb") {
-            u.replace("60x60bb", "600x600bb")
-        } else {
-            u.replace("100x100", "600x600")
-        }
-    })
+    best_url
 }
 
 fn parse_https_mzstatic_url(url: &str) -> Option<(String, String)> {
@@ -751,49 +964,67 @@ fn parse_https_mzstatic_url(url: &str) -> Option<(String, String)> {
     Some((host.to_string(), format!("/{path_part}")))
 }
 
-fn fetch_itunes_artwork(
+async fn fetch_itunes_artwork(
     title: &str,
     artist: &str,
     album: &str,
     cache_dir: Option<&Path>,
 ) -> Option<String> {
-    let term = if artist.trim().is_empty() {
-        title.trim().to_string()
-    } else {
-        format!("{} {}", artist.trim(), title.trim())
+    let cleaned_t = clean_title(title, artist);
+    let cleaned_a = clean_artist(artist);
+    let term = match (cleaned_t.trim(), cleaned_a.trim()) {
+        ("", "") => return None,
+        (t, "") => t.to_string(),
+        ("", a) => a.to_string(),
+        (t, a) => format!("{t} {a}"),
     };
-    if term.is_empty() {
-        return None;
-    }
-    let path = format!(
-        "/search?media=music&entity=song&limit=5&term={}",
-        crate::lyrical::url_encode(&term)
+
+    let search_url = format!(
+        "https://itunes.apple.com/search?term={}&entity=song&limit=8",
+        url_encode(&term)
     );
-    let (status, _, body) = crate::lyrical::winhttp_get_bytes(
-        "itunes.apple.com",
-        &path,
-        "Accept: application/json\r\n",
+    let (status, body) = paced_provider_get(
+        ProviderId::Itunes,
+        &search_url,
+        &[("Accept", "application/json")],
         512 * 1024,
+        None,
     )
+    .await
     .ok()?;
     if status != 200 {
         return None;
     }
-    let artwork_url = pick_itunes_artwork_url(&body, title, artist)?;
-    let (host, img_path) = parse_https_mzstatic_url(&artwork_url)?;
-    let (img_status, _, img_bytes) = crate::lyrical::winhttp_get_bytes(
-        &host,
-        &img_path,
-        "Accept: image/*,*/*\r\n",
-        4 * 1024 * 1024,
+
+    let artwork_url = pick_itunes_artwork_url(&body, title, artist, album)?;
+    parse_https_mzstatic_url(&artwork_url)?;
+
+    let (img_status, _, img_bytes) = http_get_bytes_capped(
+        &artwork_url,
+        &[("Accept", "image/*,*/*")],
+        MAX_ONLINE_ARTWORK_BYTES,
+        None,
     )
+    .await
     .ok()?;
     if img_status != 200 {
         return None;
     }
-    let (data_url, jpg_opt) = normalize_artwork_bytes(&img_bytes)?;
-    if let (Some(dir), Some(jpg)) = (cache_dir, jpg_opt.as_ref()) {
-        save_cached_artwork(dir, title, artist, album, jpg);
+
+    let (data_url, jpg_opt) =
+        tokio::task::spawn_blocking(move || normalize_artwork_bytes(&img_bytes))
+            .await
+            .ok()
+            .flatten()?;
+    if let (Some(dir), Some(jpg)) = (cache_dir, jpg_opt) {
+        let dir_owned = dir.to_path_buf();
+        let t = title.to_string();
+        let a = artist.to_string();
+        let al = album.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            save_cached_artwork(&dir_owned, &t, &a, &al, &jpg);
+        })
+        .await;
     }
     Some(data_url)
 }
@@ -974,10 +1205,10 @@ mod tests {
     #[test]
     fn picks_matching_itunes_artwork_and_upgrades_resolution() {
         let json = br#"{"results":[
-            {"trackName":"Other Song","artistName":"Someone Else","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music/v4/wrong/100x100bb.jpg"},
-            {"trackName":"Totoong tayo","artistName":"Jin DC","artworkUrl100":"https://is2-ssl.mzstatic.com/image/thumb/Music/v4/right/100x100bb.jpg"}
+            {"trackName":"Other Song","artistName":"Someone Else","collectionName":"Other Album","artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music/v4/wrong/100x100bb.jpg"},
+            {"trackName":"Totoong tayo","artistName":"Jin DC","collectionName":"Single","artworkUrl100":"https://is2-ssl.mzstatic.com/image/thumb/Music/v4/right/100x100bb.jpg"}
         ]}"#;
-        let url = pick_itunes_artwork_url(json, "Totoong tayo", "Jin DC").unwrap();
+        let url = pick_itunes_artwork_url(json, "Totoong tayo", "Jin DC", "").unwrap();
         assert_eq!(
             url,
             "https://is2-ssl.mzstatic.com/image/thumb/Music/v4/right/600x600bb.jpg"
@@ -991,5 +1222,61 @@ mod tests {
         );
         assert!(parse_https_mzstatic_url("http://is1-ssl.mzstatic.com/a.jpg").is_none());
         assert!(parse_https_mzstatic_url("https://evil.example.com/a.jpg").is_none());
+    }
+
+    #[test]
+    fn itunes_matcher_handles_cleaned_titles_albums_and_rejects_non_mzstatic() {
+        let json = br#"{"results":[
+            {"trackName":"Blinding Lights","artistName":"The Weeknd","collectionName":"After Hours","artworkUrl100":"https://evil.example.com/100x100bb.jpg"},
+            {"trackName":"Blinding Lights","artistName":"The Weeknd","collectionName":"After Hours","artworkUrl100":"https://is3-ssl.mzstatic.com/image/thumb/Music/v4/ah/100x100bb.jpg"}
+        ]}"#;
+        let url = pick_itunes_artwork_url(
+            json,
+            "The Weeknd - Blinding Lights (Official Music Video)",
+            "The Weeknd - Topic",
+            "After Hours",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://is3-ssl.mzstatic.com/image/thumb/Music/v4/ah/600x600bb.jpg"
+        );
+
+        let album_only = br#"{"results":[
+            {"trackName":"Different Track","artistName":"The Weeknd","collectionName":"After Hours","artworkUrl60":"https://is4-ssl.mzstatic.com/image/thumb/Music/v4/al/60x60bb.jpg"}
+        ]}"#;
+        let album_url =
+            pick_itunes_artwork_url(album_only, "Unlisted Intro", "The Weeknd", "After Hours")
+                .unwrap();
+        assert_eq!(
+            album_url,
+            "https://is4-ssl.mzstatic.com/image/thumb/Music/v4/al/600x600bb.jpg"
+        );
+    }
+
+    #[test]
+    fn artwork_cache_prunes_oldest_entries_beyond_byte_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "peek_art_lru_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.jpg");
+        let newer = dir.join("newer.jpg");
+        let newest = dir.join("newest.jpg");
+        fs::write(&old, vec![0xFFu8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&newer, vec![0xFFu8; 60]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&newest, vec![0xFFu8; 60]).unwrap();
+
+        prune_artwork_cache(&dir, 120, Some(&newest));
+        assert!(!old.exists(), "oldest cover should be evicted");
+        assert!(newer.exists());
+        assert!(newest.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
