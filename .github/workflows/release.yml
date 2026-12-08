@@ -51,11 +51,8 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - **Native Windows GPU Stats**: Replaced Network stats in Controls with real-time DXGI + PDH GPU utilization, VRAM readout, and sparkline (works across NVIDIA, AMD, and Intel with zero child processes)
-            - **26 Customizable Global Shortcuts**: Click-to-record keybinder in Settings → Shortcuts with sensible defaults, conflict detection, Clear, per-action Reset, and Reset defaults
-            - **Configurable Idle Pill Pins**: Pin compact `Date`, `CPU %`, `GPU %`, `RAM %`, `Battery`, `Volume`, `Mic`, `Alerts`, `DND`, `Files`, and AI quota rings beside the clock in Settings → Notch (zero polling for unpinned sensors)
-            - **Opt-in Live AI Quota Sync & Clean Empty States**: Real-time quota sync for Codex (`wham/usage`), Claude (`statusLine` + opt-in OAuth usage), and Antigravity (`agy usage --json`), plus clean empty/undetected states when AI tools aren't installed
-            - **Removed Launcher Tab**: Streamlined the notch navigation bar and cleaned up Start Menu scanning
+            - **Eliminated Open/Close Black Box Flash**: Replaced the padded static transition region with a native Rust `SetWindowRgn` animator enforcing `SetWindowRgn ⊆ painted .notch-shell` on every frame so zero black borders or black close boxes appear in **On hover** or **Always** mode
+            - **Smooth Native Close & Open**: Closing to hidden now smoothly collapses the real painted panel before clearing the region to `0×0`, and opening waits for WebView2 to paint the full target panel before smoothly expanding `SetWindowRgn`
 
             ### How to Download & Install
 

@@ -440,6 +440,7 @@ export function App() {
             targetWidth: nextDims.width,
             targetHeight: nextDims.height,
             focus: opts?.focus ?? true,
+            animate,
           },
         );
         if (version !== requestVersion.current) return;
@@ -449,14 +450,17 @@ export function App() {
           mode: next,
           targetWidth: nextDims.width,
           targetHeight: nextDims.height,
-          settled: false,
+          settled: !deferRegion,
         };
         setMode(next);
+        if (next === "hidden") {
+          setHiddenSettled(true);
+        }
         setError("");
 
         if (deferRegion) {
-          // Wait two painted animation frames after waking from SW_HIDE (e.g. exiting fullscreen)
-          // so WebView2 commits a transparent frame before unmasking the HWND region.
+          // Wait two painted frames so React + WebView2 commit the full target .notch-shell
+          // before Rust smoothly expands SetWindowRgn (strictly SetWindowRgn ⊆ painted).
           revealRafRef.current = requestAnimationFrame(() => {
             revealRafRef.current = requestAnimationFrame(() => {
               revealRafRef.current = 0;
@@ -466,16 +470,17 @@ export function App() {
                 targetWidth: nextDims.width,
                 targetHeight: nextDims.height,
                 token,
-              }).catch(() => {});
+                animate,
+              })
+                .then(() => {
+                  if (activeTransitionRef.current?.token === token) {
+                    activeTransitionRef.current.settled = true;
+                  }
+                })
+                .catch(() => {});
             });
           });
         }
-
-        const sameSize = prevDims.width === nextDims.width && prevDims.height === nextDims.height;
-        const safetyDelay = !animate || sameSize ? (deferRegion ? 90 : 24) : 420;
-        settleTimer.current = setTimeout(() => {
-          settleActiveTransition();
-        }, safetyDelay);
       } catch (failure) {
         if (version === requestVersion.current) {
           setError(String(failure));
@@ -1050,17 +1055,16 @@ export function App() {
             (mode === "hidden" && hiddenSettled ? " hidden-settled" : "") +
             (musicThemeActive ? " music-themed" : "")
           }
-          style={shellStyle}
-          initial={false}
-          animate={{
+          style={{
+            ...shellStyle,
             width: dims.width,
             height: dims.height,
             borderBottomLeftRadius: dims.radius,
             borderBottomRightRadius: dims.radius,
             opacity: mode === "hidden" && hiddenSettled ? 0 : 1,
           }}
+          initial={false}
           transition={springTransition}
-          onAnimationComplete={settleActiveTransition}
           onMouseEnter={() => {
             clearTimeout(leavePreviewTimer.current);
             clearTimeout(autoCloseTimer.current);

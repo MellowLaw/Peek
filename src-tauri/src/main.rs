@@ -296,6 +296,7 @@ fn main() {
         .manage(island::Transition::default())
         .manage(island::CurrentMode::default())
         .manage(island::CurrentLogicalSize::default())
+        .manage(island::CurrentRegionLogical::default())
         .manage(island::FullscreenActive::default())
         .manage(island::UserHidden::default())
         .manage(windows::ForegroundTracker::default())

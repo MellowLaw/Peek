@@ -10,11 +10,17 @@ use crate::preferences::{PreferencesState, SizePreset};
 pub const STAGE_LOGICAL_W: f64 = 620.0;
 pub const STAGE_LOGICAL_H: f64 = 520.0;
 pub const EAR_LOGICAL_PX: f64 = 10.0;
-const CANVAS_PAD_X_LOGICAL: f64 = 28.0;
-const CANVAS_PAD_Y_LOGICAL: f64 = 12.0;
 
 #[derive(Default)]
 pub struct Transition(AtomicU64);
+
+pub struct CurrentRegionLogical(pub Mutex<(f64, f64, f64)>);
+
+impl Default for CurrentRegionLogical {
+    fn default() -> Self {
+        Self(Mutex::new((108.0, 30.0, 16.0)))
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,14 +154,22 @@ fn ear_logical_for(mode: Mode) -> f64 {
     }
 }
 
-fn transition_span(mode: Mode, prev_logical: (f64, f64), next_logical: (f64, f64)) -> (f64, f64) {
-    if matches!(mode, Mode::Hidden) {
-        prev_logical
+pub(crate) fn ease_out_cubic(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Compute the largest `SetWindowRgn` size that is guaranteed to stay inside BOTH the outgoing
+/// and incoming `.notch-shell` before React paints the next state.
+pub(crate) fn safe_pre_paint_region(
+    cur: (f64, f64),
+    next: (f64, f64),
+    next_is_hidden: bool,
+) -> (f64, f64) {
+    if next_is_hidden {
+        (0.0, 0.0)
     } else {
-        (
-            prev_logical.0.max(next_logical.0),
-            prev_logical.1.max(next_logical.1),
-        )
+        (cur.0.min(next.0), cur.1.min(next.1))
     }
 }
 
@@ -302,6 +316,11 @@ pub fn initialize(
     let app = window.app_handle();
     *app.state::<CurrentMode>().0.lock().unwrap() = initial;
     *app.state::<CurrentLogicalSize>().0.lock().unwrap() = (w, h);
+    *app.state::<CurrentRegionLogical>().0.lock().unwrap() = if matches!(initial, Mode::Hidden) {
+        (0.0, 0.0, 14.0)
+    } else {
+        (w, h, mode_corner_radius(initial))
+    };
 
     let metrics = monitor_metrics(window, monitor_name)?;
     let (pos, stage_size) = stage_physical_bounds(metrics);
@@ -700,10 +719,102 @@ pub fn list_monitors(window: WebviewWindow) -> Result<Vec<MonitorInfo>, String> 
         .collect())
 }
 
-/// Phase 1 of GPU-driven spring transition: unmask a centered region covering both previous
-/// and target notch dimensions inside Peek's fixed HWND stage (zero `SetWindowPos`, zero resize stutter).
-/// When waking from `SW_HIDE` (e.g. exiting fullscreen), keeps the HWND region at 0x0 and returns
-/// `defer_region: true` so the frontend can unmask only after React + WebView2 have painted a frame.
+async fn apply_region_frame(
+    window: &WebviewWindow,
+    token: u64,
+    stage_size: PhysicalSize<u32>,
+    scale: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+) -> Result<bool, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if target.state::<Transition>().0.load(Ordering::SeqCst) != token {
+                let _ = send.send(Ok(false));
+                return;
+            }
+            #[cfg(windows)]
+            let res = if w < 2.0 || h < 2.0 {
+                crate::windows::clear_island_region(&target).map(|_| true)
+            } else {
+                let rw = even_px(w * scale).min(stage_size.width);
+                let rh = ((h * scale).round() as u32).clamp(2, stage_size.height);
+                crate::windows::set_island_region(
+                    &target,
+                    stage_size.width,
+                    rw,
+                    rh,
+                    scale,
+                    r.max(8.0),
+                    0,
+                    true,
+                )
+                .map(|_| true)
+            };
+            #[cfg(not(windows))]
+            let res = {
+                let _ = (stage_size, scale, w, h, r);
+                Ok(true)
+            };
+            if matches!(res, Ok(true)) {
+                *target
+                    .app_handle()
+                    .state::<CurrentRegionLogical>()
+                    .0
+                    .lock()
+                    .unwrap() = if w < 2.0 || h < 2.0 {
+                    (0.0, 0.0, 14.0)
+                } else {
+                    (w, h, r)
+                };
+            }
+            let _ = send.send(res);
+        })
+        .map_err(|error| error.to_string())?;
+    receive.await.map_err(|error| error.to_string())?
+}
+
+async fn animate_region_to(
+    window: &WebviewWindow,
+    token: u64,
+    stage_size: PhysicalSize<u32>,
+    scale: f64,
+    from: (f64, f64, f64),
+    to: (f64, f64, f64),
+    duration_ms: u64,
+) -> Result<bool, String> {
+    if duration_ms == 0 || ((from.0 - to.0).abs() < 1.0 && (from.1 - to.1).abs() < 1.0) {
+        return apply_region_frame(window, token, stage_size, scale, to.0, to.1, to.2).await;
+    }
+    let start = Instant::now();
+    let dur = Duration::from_millis(duration_ms);
+    loop {
+        if window.state::<Transition>().0.load(Ordering::SeqCst) != token {
+            return Ok(false);
+        }
+        let elapsed = start.elapsed();
+        let p = (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0);
+        let e = ease_out_cubic(p);
+        let cur_w = from.0 + (to.0 - from.0) * e;
+        let cur_h = from.1 + (to.1 - from.1) * e;
+        let cur_r = from.2 + (to.2 - from.2) * e;
+        let keep_going =
+            apply_region_frame(window, token, stage_size, scale, cur_w, cur_h, cur_r).await?;
+        if !keep_going {
+            return Ok(false);
+        }
+        if p >= 1.0 {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+}
+
+/// Phase 1 of native region transition: shrink `SetWindowRgn` to `safe_pre_paint_region` while
+/// React still renders the outgoing `.notch-shell`, guaranteeing `SetWindowRgn ⊆ painted`.
 #[tauri::command]
 pub async fn prepare_island_transition(
     window: WebviewWindow,
@@ -711,6 +822,7 @@ pub async fn prepare_island_transition(
     target_width: Option<f64>,
     target_height: Option<f64>,
     focus: Option<bool>,
+    animate: Option<bool>,
 ) -> Result<PrepareTransitionResult, String> {
     let app = window.app_handle().clone();
     let (preferred_monitor, preset) = {
@@ -718,8 +830,8 @@ pub async fn prepare_island_transition(
         let prefs = prefs_state.0.lock().unwrap();
         (prefs.monitor_name.clone(), prefs.size_preset)
     };
-    let prev_logical = *app.state::<CurrentLogicalSize>().0.lock().unwrap();
     let (next_w, next_h) = resolve_logical_size(mode, preset, target_width, target_height);
+    let next_r = mode_corner_radius(mode);
     *app.state::<CurrentMode>().0.lock().unwrap() = mode;
     *app.state::<CurrentLogicalSize>().0.lock().unwrap() = (next_w, next_h);
 
@@ -755,10 +867,39 @@ pub async fn prepare_island_transition(
     let drag_active = false;
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
     let (_, stage_size) = stage_physical_bounds(metrics);
-    let (span_w, span_h) = transition_span(mode, prev_logical, (next_w, next_h));
-    let canvas_w = even_px((span_w + CANVAS_PAD_X_LOGICAL) * metrics.scale).min(stage_size.width);
-    let canvas_h = (((span_h + CANVAS_PAD_Y_LOGICAL) * metrics.scale).round() as u32)
-        .clamp(2, stage_size.height);
+    let do_animate = animate.unwrap_or(true);
+
+    let cur = *app.state::<CurrentRegionLogical>().0.lock().unwrap();
+    let (safe_w, safe_h) = safe_pre_paint_region(
+        (cur.0, cur.1),
+        (next_w, next_h),
+        matches!(mode, Mode::Hidden),
+    );
+
+    if cur.0 > safe_w + 0.5 || cur.1 > safe_h + 0.5 {
+        let dur = if do_animate { 115 } else { 0 };
+        let to_target = if matches!(mode, Mode::Hidden) {
+            (safe_w.max(cur.0.min(120.0)), 0.0, 14.0)
+        } else {
+            (safe_w, safe_h, next_r)
+        };
+        let still_active = animate_region_to(
+            &window,
+            token,
+            stage_size,
+            metrics.scale,
+            cur,
+            to_target,
+            dur,
+        )
+        .await?;
+        if !still_active {
+            return Ok(PrepareTransitionResult {
+                token,
+                defer_region: false,
+            });
+        }
+    }
 
     let (send, receive) = tokio::sync::oneshot::channel();
     let target = window.clone();
@@ -771,60 +912,83 @@ pub async fn prepare_island_transition(
                 }));
                 return;
             }
-            #[cfg(windows)]
-            let res: Result<bool, String> = (|| {
-                let woke_from_hidden =
-                    if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
-                        crate::windows::set_island_window_visible_raw(
-                            &target,
-                            true,
-                            !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
-                        )?
-                    } else {
-                        false
-                    };
-                crate::windows::enforce_frameless_popup(&target, should_focus)?;
-                if !woke_from_hidden {
-                    crate::windows::set_island_region(
-                        &target,
-                        stage_size.width,
-                        canvas_w,
-                        canvas_h,
-                        metrics.scale,
-                        mode_corner_radius(mode).max(16.0),
-                        0,
-                        true,
-                    )?;
+            if matches!(mode, Mode::Hidden) {
+                #[cfg(windows)]
+                let res: Result<(), String> = (|| {
+                    crate::windows::clear_island_region(&target)?;
+                    crate::windows::enforce_frameless_popup(&target, false)?;
+                    if fs_active || user_hidden {
+                        let _ =
+                            crate::windows::set_island_window_visible_raw(&target, false, false)?;
+                    }
+                    Ok(())
+                })();
+                #[cfg(not(windows))]
+                let res: Result<(), String> = target
+                    .set_focusable(false)
+                    .map_err(|error| error.to_string());
+                if res.is_ok() {
+                    *target
+                        .app_handle()
+                        .state::<CurrentRegionLogical>()
+                        .0
+                        .lock()
+                        .unwrap() = (0.0, 0.0, 14.0);
                 }
-                Ok(woke_from_hidden)
-            })();
-            #[cfg(not(windows))]
-            let res: Result<bool, String> = {
-                let _ = (stage_size, canvas_w, canvas_h);
-                target
-                    .set_focusable(should_focus)
-                    .map_err(|error| error.to_string())?;
-                Ok(false)
-            };
+                let _ = send.send(res.map(|_| PrepareTransitionResult {
+                    token,
+                    defer_region: false,
+                }));
+                return;
+            }
 
-            let res = res.and_then(|defer_region| {
+            #[cfg(windows)]
+            let res: Result<(), String> = (|| {
+                let woke_from_hidden = if !user_hidden && !overlay_active {
+                    crate::windows::set_island_window_visible_raw(
+                        &target,
+                        true,
+                        !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
+                    )?
+                } else {
+                    false
+                };
+                if woke_from_hidden {
+                    *target
+                        .app_handle()
+                        .state::<CurrentRegionLogical>()
+                        .0
+                        .lock()
+                        .unwrap() = (0.0, 0.0, 14.0);
+                }
+                crate::windows::enforce_frameless_popup(&target, should_focus)?;
                 if should_focus {
                     target.set_focus().map_err(|error| error.to_string())?;
                 }
-                Ok(PrepareTransitionResult {
-                    token,
-                    defer_region,
-                })
-            });
-            let _ = send.send(res);
+                Ok(())
+            })();
+            #[cfg(not(windows))]
+            let res: Result<(), String> = (|| {
+                target
+                    .set_focusable(should_focus)
+                    .map_err(|error| error.to_string())?;
+                if should_focus {
+                    target.set_focus().map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })();
+            let _ = send.send(res.map(|_| PrepareTransitionResult {
+                token,
+                defer_region: true,
+            }));
         })
         .map_err(|error| error.to_string())?;
 
     receive.await.map_err(|error| error.to_string())?
 }
 
-/// Phase 1b: Unmask the HWND region after React + WebView2 have committed a painted transparent
-/// frame following a wake-up from `SW_HIDE` (prevents any unpainted black box flash).
+/// Phase 2: After React + WebView2 have painted the full target `.notch-shell`, smoothly expand
+/// `SetWindowRgn` to the target dimensions and snap the final concave-ear region.
 #[tauri::command]
 pub async fn reveal_island_region(
     window: WebviewWindow,
@@ -832,6 +996,7 @@ pub async fn reveal_island_region(
     target_width: Option<f64>,
     target_height: Option<f64>,
     token: u64,
+    animate: Option<bool>,
 ) -> Result<bool, String> {
     if matches!(mode, Mode::Hidden) {
         return Ok(false);
@@ -845,9 +1010,31 @@ pub async fn reveal_island_region(
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
     let (_, stage_size) = stage_physical_bounds(metrics);
     let (next_w, next_h) = resolve_logical_size(mode, preset, target_width, target_height);
-    let canvas_w = even_px((next_w + CANVAS_PAD_X_LOGICAL) * metrics.scale).min(stage_size.width);
-    let canvas_h = (((next_h + CANVAS_PAD_Y_LOGICAL) * metrics.scale).round() as u32)
-        .clamp(2, stage_size.height);
+    let next_r = mode_corner_radius(mode);
+    let do_animate = animate.unwrap_or(true);
+
+    let cur = *app.state::<CurrentRegionLogical>().0.lock().unwrap();
+    let start = if cur.0 < 4.0 || cur.1 < 2.0 {
+        (next_w.min(140.0), 8.0, next_r.min(16.0))
+    } else {
+        cur
+    };
+    if start.0 < next_w - 0.5 || start.1 < next_h - 0.5 {
+        let dur = if do_animate { 140 } else { 0 };
+        let still_active = animate_region_to(
+            &window,
+            token,
+            stage_size,
+            metrics.scale,
+            start,
+            (next_w, next_h, next_r),
+            dur,
+        )
+        .await?;
+        if !still_active {
+            return Ok(false);
+        }
+    }
 
     let (send, receive) = tokio::sync::oneshot::channel();
     let target = window.clone();
@@ -857,23 +1044,15 @@ pub async fn reveal_island_region(
                 let _ = send.send(Ok(false));
                 return;
             }
-            #[cfg(windows)]
-            let res = crate::windows::set_island_region(
-                &target,
-                stage_size.width,
-                canvas_w,
-                canvas_h,
-                metrics.scale,
-                mode_corner_radius(mode).max(16.0),
-                0,
-                true,
-            )
-            .map(|_| true);
-            #[cfg(not(windows))]
-            let res = {
-                let _ = (stage_size, canvas_w, canvas_h);
-                Ok(true)
-            };
+            let res = apply_settled_region(&target, mode, next_w, next_h, metrics).map(|_| true);
+            if res.is_ok() {
+                *target
+                    .app_handle()
+                    .state::<CurrentRegionLogical>()
+                    .0
+                    .lock()
+                    .unwrap() = (next_w, next_h, next_r);
+            }
             let _ = send.send(res);
         })
         .map_err(|error| error.to_string())?;
@@ -1072,10 +1251,24 @@ mod tests {
     }
 
     #[test]
-    fn hidden_transition_span_does_not_widen_outgoing_pill() {
-        let span = transition_span(Mode::Hidden, (108.0, 30.0), (220.0, 4.0));
-        assert_eq!(span, (108.0, 30.0));
-        let growing = transition_span(Mode::Expanded, (108.0, 30.0), (504.0, 320.0));
-        assert_eq!(growing, (504.0, 320.0));
+    fn safe_pre_paint_region_never_exceeds_outgoing_or_incoming_bounds() {
+        // Pure grow (Hidden -> Expanded) stays at 0x0 until React paints
+        assert_eq!(
+            safe_pre_paint_region((0.0, 0.0), (564.0, 230.0), false),
+            (0.0, 0.0)
+        );
+        // Pure shrink (Expanded -> Hidden) shrinks to 0x0 before React unmounts
+        assert_eq!(
+            safe_pre_paint_region((564.0, 230.0), (120.0, 0.0), true),
+            (0.0, 0.0)
+        );
+        // Mixed resize (Music 564x230 -> Settings 504x424) clamps to intersection 504x230
+        assert_eq!(
+            safe_pre_paint_region((564.0, 230.0), (504.0, 424.0), false),
+            (504.0, 230.0)
+        );
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+        assert!(ease_out_cubic(0.5) > 0.5);
     }
 }
