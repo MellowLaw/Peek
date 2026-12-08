@@ -1,29 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Bell,
-  Bot,
-  Camera,
   Check,
   Clipboard,
   Code2,
   Copy,
-  Crop,
-  Files,
   ListChecks,
-  Music2,
   PictureInPicture2,
   Pin,
   Plus,
-  RefreshCw,
-  ScanLine,
-  ScanText,
   Search,
-  Settings2,
-  SlidersHorizontal,
   StickyNote,
-  Timer,
   Trash2,
   X,
 } from "lucide-react";
@@ -68,20 +56,10 @@ type TimerSnapshot = {
   remainingSeconds: number;
   reminders: ReminderItem[];
 };
-type InstalledApp = { name: string; path: string };
-
 function formatMmSs(secs: number): string {
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function appMonogram(name: string): string {
-  const words = name.trim().split(/[\s\-_]+/).filter(Boolean);
-  if (words.length >= 2) {
-    return (words[0][0] + words[1][0]).toUpperCase();
-  }
-  return name.trim().slice(0, 2).toUpperCase() || "AP";
 }
 
 function relativeShort(ms: number): string {
@@ -94,10 +72,9 @@ function relativeShort(ms: number): string {
 
 export function ToolsPanel({
   section,
-  onNavigate,
 }: {
-  section: "clipboard" | "timer" | "notes" | "launcher";
-  onNavigate: (panel: PanelId) => void;
+  section: "clipboard" | "timer" | "notes";
+  onNavigate?: (panel: PanelId) => void;
 }) {
   const { preferences, save } = usePreferences();
   const subtab = section;
@@ -188,11 +165,6 @@ export function ToolsPanel({
     return n.body || n.title;
   }
 
-  // Launcher state
-  const [apps, setApps] = useState<InstalledApp[]>([]);
-  const [appIcons, setAppIcons] = useState<Record<string, string>>({});
-  const requestedIconsRef = useRef<Set<string>>(new Set());
-  const [launchQuery, setLaunchQuery] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
 
@@ -200,12 +172,6 @@ export function ToolsPanel({
     setNotice(msg);
     setTimeout(() => setNotice(""), 2000);
   };
-
-  const loadLauncher = useCallback(async () => {
-    requestedIconsRef.current.clear();
-    const list = await invoke<InstalledApp[]>("scan_installed_apps").catch(() => []);
-    setApps(list);
-  }, []);
 
   useEffect(() => {
     void invoke<ClipboardItem[]>("get_clipboard_history")
@@ -217,7 +183,6 @@ export function ToolsPanel({
     void invoke<NotesStoreData>("get_notes_and_snippets")
       .then(setNotesData)
       .catch(() => {});
-    void loadLauncher();
 
     const subClip = listen<ClipboardItem[]>("clipboard-updated", ({ payload }) =>
       setClipItems(payload),
@@ -231,7 +196,7 @@ export function ToolsPanel({
       void subTimer.then((u) => u()).catch(() => {});
       void subNotes.then((u) => u()).catch(() => {});
     };
-  }, [loadLauncher]);
+  }, []);
 
   useEffect(() => {
     if (subtab !== "timer") return;
@@ -253,88 +218,6 @@ export function ToolsPanel({
       return c.text.toLowerCase().includes(q);
     });
   }, [clipItems, clipFilter]);
-
-  const peekActions = useMemo(
-    () => [
-      { id: "music", title: "Music", subtitle: "Panel", icon: Music2, run: () => onNavigate("music") },
-      { id: "ai", title: "AI Usage", subtitle: "Panel", icon: Bot, run: () => onNavigate("ai") },
-      { id: "files", title: "Files", subtitle: "Shelf", icon: Files, run: () => onNavigate("files") },
-      {
-        id: "region",
-        title: "Region",
-        subtitle: "Capture",
-        icon: Crop,
-        run: () =>
-          void invoke("begin_screen_overlay", {
-            mode: "region",
-            addToShelf: true,
-            includeMic: false,
-            micDevice: "",
-          }),
-      },
-      {
-        id: "ocr",
-        title: "OCR Text",
-        subtitle: "Capture",
-        icon: ScanText,
-        run: () =>
-          void invoke("begin_screen_overlay", {
-            mode: "ocr",
-            addToShelf: false,
-            includeMic: false,
-            micDevice: "",
-          }),
-      },
-      {
-        id: "controls",
-        title: "Controls",
-        subtitle: "Panel",
-        icon: SlidersHorizontal,
-        run: () => onNavigate("controls"),
-      },
-      { id: "capture", title: "Capture", subtitle: "Panel", icon: ScanLine, run: () => onNavigate("capture") },
-      { id: "camera", title: "Toy Cam", subtitle: "Panel", icon: Camera, run: () => onNavigate("camera") },
-      { id: "clipboard", title: "Clipboard", subtitle: "Panel", icon: Clipboard, run: () => onNavigate("clipboard") },
-      { id: "timer", title: "Timer", subtitle: "Panel", icon: Timer, run: () => onNavigate("timer") },
-      { id: "notes", title: "Notes", subtitle: "Panel", icon: StickyNote, run: () => onNavigate("notes") },
-      { id: "alerts", title: "Alerts", subtitle: "Panel", icon: Bell, run: () => onNavigate("notifications") },
-      { id: "settings", title: "Settings", subtitle: "Panel", icon: Settings2, run: () => onNavigate("settings") },
-    ],
-    [onNavigate],
-  );
-
-  const filteredActions = useMemo(() => {
-    const q = launchQuery.trim().toLowerCase();
-    return q
-      ? peekActions.filter(
-          (a) => a.title.toLowerCase().includes(q) || a.subtitle.toLowerCase().includes(q),
-        )
-      : peekActions.slice(0, 6);
-  }, [peekActions, launchQuery]);
-
-  const filteredApps = useMemo(() => {
-    const q = launchQuery.trim().toLowerCase();
-    const list = q ? apps.filter((a) => a.name.toLowerCase().includes(q)) : apps;
-    return list.slice(0, 24);
-  }, [apps, launchQuery]);
-
-  useEffect(() => {
-    if (subtab !== "launcher" || filteredApps.length === 0) return;
-    const missing = filteredApps
-      .map((a) => a.path)
-      .filter((p) => !requestedIconsRef.current.has(p));
-    if (missing.length === 0) return;
-    for (const p of missing) {
-      requestedIconsRef.current.add(p);
-    }
-    void invoke<Record<string, string>>("get_app_icons", { paths: missing })
-      .then((res) => {
-        if (Object.keys(res).length > 0) {
-          setAppIcons((prev) => ({ ...prev, ...res }));
-        }
-      })
-      .catch(() => {});
-  }, [subtab, filteredApps]);
 
   return (
     <section aria-label="Productivity tools" className="tools-panel">
@@ -1132,102 +1015,6 @@ export function ToolsPanel({
               )}
             </>
           )}
-        </div>
-      )}
-
-      {subtab === "launcher" && (
-        <div className="tools-stack">
-          <div className="launcher-search-bar">
-            <Search size={13} className="launcher-search-ico" />
-            <input
-              type="text"
-              placeholder="Search apps & Peek actions (Ctrl+K)…"
-              value={launchQuery}
-              onChange={(e) => setLaunchQuery(e.target.value)}
-              autoFocus
-            />
-            <span className="launcher-count-pill">{apps.length}</span>
-            <button
-              type="button"
-              className="btn sm"
-              aria-label="Refresh apps"
-              title="Refresh installed apps"
-              onClick={() => void loadLauncher()}
-            >
-              <RefreshCw size={12} />
-            </button>
-          </div>
-
-          {filteredActions.length > 0 && (
-            <div className="launcher-section">
-              <div className="launcher-section-head">
-                <span className="bento-label">Peek Actions</span>
-              </div>
-              <div className="launcher-actions-grid">
-                {filteredActions.map((act) => {
-                  const Icon = act.icon;
-                  return (
-                    <button
-                      key={act.id}
-                      type="button"
-                      className="launcher-action-tile"
-                      onClick={act.run}
-                    >
-                      <Icon size={15} strokeWidth={1.85} />
-                      <span className="launcher-action-copy">
-                        <strong>{act.title}</strong>
-                        <span>{act.subtitle}</span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="launcher-section">
-            <div className="launcher-section-head">
-              <span className="bento-label">Apps</span>
-            </div>
-            {filteredApps.length === 0 ? (
-              <div className="empty-panel">
-                <span>No matching apps</span>
-              </div>
-            ) : (
-              <div className="launcher-apps-grid">
-                {filteredApps.map((app) => {
-                  const iconUrl = appIcons[app.path];
-                  return (
-                    <button
-                      key={app.path}
-                      type="button"
-                      className="launcher-app-tile"
-                      title={app.name}
-                      onClick={() =>
-                        void invoke("launch_app", { path: app.path }).catch((e) =>
-                          setError(String(e)),
-                        )
-                      }
-                    >
-                      {iconUrl ? (
-                        <img
-                          src={iconUrl}
-                          alt=""
-                          className="launcher-app-icon"
-                          draggable={false}
-                        />
-                      ) : (
-                        <span className="launcher-app-monogram" aria-hidden="true">
-                          {appMonogram(app.name)}
-                        </span>
-                      )}
-                      <span className="launcher-app-name">{app.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
         </div>
       )}
 

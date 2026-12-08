@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 use tauri::Manager;
 
-pub const ALL_PANELS: [&str; 12] = [
+pub const ALL_PANELS: [&str; 11] = [
     "music",
     "ai",
     "files",
@@ -14,12 +15,172 @@ pub const ALL_PANELS: [&str; 12] = [
     "clipboard",
     "timer",
     "notes",
-    "launcher",
     "notifications",
     "settings",
 ];
 
 pub const AI_PROVIDERS: [&str; 3] = ["claude", "gemini", "codex"];
+
+pub const IDLE_WIDGET_IDS: [&str; 10] = [
+    "date", "cpu", "gpu", "ram", "battery", "volume", "mic", "alerts", "dnd", "files",
+];
+
+pub const DEFAULT_SHORTCUTS: &[(&str, &str)] = &[
+    ("toggle", "Ctrl+Alt+Space"),
+    ("captureRegion", "Ctrl+Alt+S"),
+    ("captureFull", "Ctrl+Alt+P"),
+    ("captureOcr", "Ctrl+Alt+O"),
+    ("captureColor", "Ctrl+Alt+I"),
+    ("captureRecord", "Ctrl+Alt+R"),
+    ("openMusic", "Ctrl+Alt+M"),
+    ("openAi", "Ctrl+Alt+A"),
+    ("openFiles", "Ctrl+Alt+F"),
+    ("openClipboard", "Ctrl+Alt+V"),
+    ("openNotes", "Ctrl+Alt+N"),
+    ("openTimer", "Ctrl+Alt+T"),
+    ("openControls", "Ctrl+Alt+C"),
+    ("openCamera", "Ctrl+Alt+K"),
+    ("toggleMicMute", "Ctrl+Alt+U"),
+    ("toggleMasterMute", "Ctrl+Alt+0"),
+    ("toggleDnd", "Ctrl+Alt+D"),
+    ("openFloatingNote", "Ctrl+Alt+J"),
+    ("openFloatingCamera", "Ctrl+Alt+W"),
+    ("mediaPlayPause", ""),
+    ("mediaNext", ""),
+    ("mediaPrev", ""),
+    ("snapLeft", ""),
+    ("snapRight", ""),
+    ("snapMaximize", ""),
+    ("snapCenter", ""),
+];
+
+pub fn default_shortcuts_map() -> BTreeMap<String, String> {
+    DEFAULT_SHORTCUTS
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+/// Validate and canonicalize a global shortcut string (e.g. `Ctrl+Alt+S`).
+/// Empty string means unassigned. Non-empty combos must include at least one modifier
+/// and one non-modifier key so normal typing is never hijacked globally.
+pub fn validate_shortcut_combo(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    let mut key: Option<String> = None;
+
+    for part in trimmed.split('+') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" => has_alt = true,
+            "shift" => has_shift = true,
+            "super" | "meta" | "win" | "cmd" | "command" => has_super = true,
+            other => {
+                if key.is_some() {
+                    return Err("Shortcut can only contain one main key".into());
+                }
+                let canonical = canonical_shortcut_key(other)
+                    .ok_or_else(|| format!("Unsupported shortcut key: {tok}"))?;
+                key = Some(canonical);
+            }
+        }
+    }
+
+    let main_key = key.ok_or_else(|| "Shortcut needs a key alongside modifiers".to_string())?;
+    if !(has_ctrl || has_alt || has_shift || has_super) {
+        return Err(
+            "Shortcut must include at least one modifier (Ctrl, Alt, Shift, or Win)".into(),
+        );
+    }
+
+    let mut out = Vec::new();
+    if has_ctrl {
+        out.push("Ctrl".to_string());
+    }
+    if has_alt {
+        out.push("Alt".to_string());
+    }
+    if has_shift {
+        out.push("Shift".to_string());
+    }
+    if has_super {
+        out.push("Super".to_string());
+    }
+    out.push(main_key);
+    Ok(out.join("+"))
+}
+
+fn canonical_shortcut_key(lower: &str) -> Option<String> {
+    if lower.len() == 1 {
+        let ch = lower.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase().to_string());
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch.to_string());
+        }
+        return match ch {
+            '-' => Some("Minus".into()),
+            '=' => Some("Equal".into()),
+            '[' => Some("BracketLeft".into()),
+            ']' => Some("BracketRight".into()),
+            '\\' => Some("Backslash".into()),
+            ';' => Some("Semicolon".into()),
+            '\'' => Some("Quote".into()),
+            ',' => Some("Comma".into()),
+            '.' => Some("Period".into()),
+            '/' => Some("Slash".into()),
+            '`' => Some("Backquote".into()),
+            _ => None,
+        };
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=12).contains(&n) {
+                return Some(format!("F{n}"));
+            }
+        }
+    }
+    let named = match lower {
+        "space" => "Space",
+        "tab" => "Tab",
+        "enter" | "return" => "Enter",
+        "backspace" => "Backspace",
+        "delete" | "del" => "Delete",
+        "insert" | "ins" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "pgup" => "PageUp",
+        "pagedown" | "pgdn" => "PageDown",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "minus" => "Minus",
+        "equal" => "Equal",
+        "bracketleft" => "BracketLeft",
+        "bracketright" => "BracketRight",
+        "backslash" => "Backslash",
+        "semicolon" => "Semicolon",
+        "quote" => "Quote",
+        "comma" => "Comma",
+        "period" => "Period",
+        "slash" => "Slash",
+        "backquote" => "Backquote",
+        _ => return None,
+    };
+    Some(named.to_string())
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +251,8 @@ pub struct Preferences {
     pub enabled_panels: Vec<String>,
     pub toggle_shortcut: String,
     pub capture_shortcut: String,
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, String>,
     pub lyrics_enabled: bool,
     #[serde(default = "default_true")]
     pub idle_lyrics_enabled: bool,
@@ -105,6 +268,10 @@ pub struct Preferences {
     pub local_api_token: String,
     pub pinned_repos: Vec<String>,
     pub pinned_ai_providers: Vec<String>,
+    #[serde(default)]
+    pub pinned_idle_widgets: Vec<String>,
+    #[serde(default)]
+    pub ai_live_quota_enabled: bool,
     pub ai_budgets: ProviderBudgets,
     #[serde(default)]
     pub camera_panel_added: bool,
@@ -131,6 +298,7 @@ impl Default for Preferences {
             enabled_panels: ALL_PANELS.iter().map(|s| (*s).to_string()).collect(),
             toggle_shortcut: "Ctrl+Alt+Space".into(),
             capture_shortcut: "Ctrl+Alt+S".into(),
+            shortcuts: default_shortcuts_map(),
             lyrics_enabled: true,
             idle_lyrics_enabled: true,
             autostart: false,
@@ -145,6 +313,8 @@ impl Default for Preferences {
             local_api_token: String::new(),
             pinned_repos: Vec::new(),
             pinned_ai_providers: Vec::new(),
+            pinned_idle_widgets: Vec::new(),
+            ai_live_quota_enabled: false,
             ai_budgets: ProviderBudgets::default(),
             camera_panel_added: true,
             skipped_update_version: String::new(),
@@ -168,7 +338,7 @@ impl Preferences {
         let mut panels = Vec::new();
         for candidate in self.enabled_panels {
             if candidate == "tools" {
-                for tool in ["clipboard", "timer", "notes", "launcher"] {
+                for tool in ["clipboard", "timer", "notes"] {
                     let t = tool.to_string();
                     if !panels.contains(&t) {
                         panels.push(t);
@@ -203,11 +373,50 @@ impl Preferences {
             }
         }
         self.pinned_ai_providers = pinned_ai;
-        self.toggle_shortcut = self.toggle_shortcut.trim().to_string();
-        self.capture_shortcut = self.capture_shortcut.trim().to_string();
-        if self.toggle_shortcut.is_empty() {
-            self.toggle_shortcut = "Ctrl+Alt+Space".into();
+        let mut pinned_idle = Vec::new();
+        for widget in self.pinned_idle_widgets {
+            if IDLE_WIDGET_IDS.contains(&widget.as_str())
+                && !pinned_idle.contains(&widget)
+                && pinned_idle.len() < 6
+            {
+                pinned_idle.push(widget);
+            }
         }
+        self.pinned_idle_widgets = pinned_idle;
+
+        let was_empty_map = self.shortcuts.is_empty();
+        let mut normalized_shortcuts = default_shortcuts_map();
+        if was_empty_map {
+            let legacy_toggle = self.toggle_shortcut.trim();
+            if !legacy_toggle.is_empty() {
+                if let Ok(canon) = validate_shortcut_combo(legacy_toggle) {
+                    normalized_shortcuts.insert("toggle".into(), canon);
+                }
+            }
+            let legacy_cap = self.capture_shortcut.trim();
+            if !legacy_cap.is_empty() {
+                if let Ok(canon) = validate_shortcut_combo(legacy_cap) {
+                    normalized_shortcuts.insert("captureRegion".into(), canon);
+                }
+            }
+        } else {
+            for (k, default_val) in DEFAULT_SHORTCUTS {
+                if let Some(raw) = self.shortcuts.get(*k) {
+                    let val =
+                        validate_shortcut_combo(raw).unwrap_or_else(|_| (*default_val).into());
+                    normalized_shortcuts.insert((*k).to_string(), val);
+                }
+            }
+        }
+        self.toggle_shortcut = normalized_shortcuts
+            .get("toggle")
+            .cloned()
+            .unwrap_or_else(|| "Ctrl+Alt+Space".into());
+        self.capture_shortcut = normalized_shortcuts
+            .get("captureRegion")
+            .cloned()
+            .unwrap_or_default();
+        self.shortcuts = normalized_shortcuts;
         if self.local_api_enabled && self.local_api_token.trim().is_empty() {
             #[cfg(windows)]
             {
@@ -235,11 +444,19 @@ pub struct PreferencesState(pub Mutex<Preferences>);
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ShortcutEntryState {
+    pub active: bool,
+    pub error: String,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShortcutStates {
     pub toggle: bool,
     pub capture: bool,
     pub toggle_error: String,
     pub capture_error: String,
+    pub entries: BTreeMap<String, ShortcutEntryState>,
 }
 
 pub struct ShortcutsState(pub Mutex<ShortcutStates>);
@@ -343,11 +560,17 @@ pub async fn save_preferences(
 
     *app.state::<PreferencesState>().0.lock().unwrap() = next.clone();
 
-    if next.toggle_shortcut != previous.toggle_shortcut
+    if next.shortcuts != previous.shortcuts
+        || next.toggle_shortcut != previous.toggle_shortcut
         || next.capture_shortcut != previous.capture_shortcut
     {
         let states = crate::register_shortcuts(&app, &next);
         *app.state::<ShortcutsState>().0.lock().unwrap() = states;
+    }
+
+    if next.ai_live_quota_enabled != previous.ai_live_quota_enabled {
+        app.state::<crate::dev_monitor::DevMonitorState>()
+            .set_live_quota_enabled(next.ai_live_quota_enabled);
     }
 
     app.state::<crate::activity::ActivityManager>()
@@ -433,7 +656,6 @@ mod tests {
                 "clipboard",
                 "timer",
                 "notes",
-                "launcher",
                 "settings"
             ]
         );
@@ -441,6 +663,34 @@ mod tests {
         assert_eq!(budgets_json["claude5hTokens"], 25_000_000);
         assert_eq!(budgets_json["geminiWeeklyTokens"], 500_000_000);
         assert!(normalized.pinned_ai_providers.is_empty());
+        assert!(normalized.pinned_idle_widgets.is_empty());
+        assert!(!normalized.ai_live_quota_enabled);
+        assert_eq!(
+            normalized.shortcuts.get("toggle").map(String::as_str),
+            Some("Ctrl+Alt+Space")
+        );
+        assert_eq!(
+            normalized
+                .shortcuts
+                .get("captureRegion")
+                .map(String::as_str),
+            Some("Ctrl+Alt+S")
+        );
+    }
+
+    #[test]
+    fn validates_and_canonicalizes_shortcut_combos() {
+        assert_eq!(validate_shortcut_combo("").unwrap(), "");
+        assert_eq!(
+            validate_shortcut_combo("alt + ctrl + k").unwrap(),
+            "Ctrl+Alt+K"
+        );
+        assert_eq!(
+            validate_shortcut_combo("shift+ctrl+space").unwrap(),
+            "Ctrl+Shift+Space"
+        );
+        assert!(validate_shortcut_combo("K").is_err());
+        assert!(validate_shortcut_combo("Ctrl+Alt").is_err());
     }
 
     #[test]

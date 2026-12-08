@@ -18,7 +18,6 @@ export type PanelId =
   | "clipboard"
   | "timer"
   | "notes"
-  | "launcher"
   | "notifications"
   | "settings";
 
@@ -26,6 +25,45 @@ export type Accent = "neutral" | "blue" | "green" | "amber" | "rose";
 export type SizePreset = "compact" | "standard" | "large";
 export type AutoCloseMode = "off" | "clickOutside" | "leaveAndClick";
 export type AiProviderId = "claude" | "gemini" | "codex";
+export type IdleWidgetId =
+  | "date"
+  | "cpu"
+  | "gpu"
+  | "ram"
+  | "battery"
+  | "volume"
+  | "mic"
+  | "alerts"
+  | "dnd"
+  | "files";
+
+export type ShortcutId =
+  | "toggle"
+  | "captureRegion"
+  | "captureFull"
+  | "captureOcr"
+  | "captureColor"
+  | "captureRecord"
+  | "openMusic"
+  | "openAi"
+  | "openFiles"
+  | "openClipboard"
+  | "openNotes"
+  | "openTimer"
+  | "openControls"
+  | "openCamera"
+  | "toggleMicMute"
+  | "toggleMasterMute"
+  | "toggleDnd"
+  | "openFloatingNote"
+  | "openFloatingCamera"
+  | "mediaPlayPause"
+  | "mediaNext"
+  | "mediaPrev"
+  | "snapLeft"
+  | "snapRight"
+  | "snapMaximize"
+  | "snapCenter";
 
 export type ProviderBudgets = {
   claude5hTokens: number;
@@ -49,6 +87,7 @@ export type Preferences = {
   enabledPanels: PanelId[];
   toggleShortcut: string;
   captureShortcut: string;
+  shortcuts: Record<ShortcutId, string>;
   lyricsEnabled: boolean;
   idleLyricsEnabled: boolean;
   autostart: boolean;
@@ -63,6 +102,8 @@ export type Preferences = {
   localApiToken: string;
   pinnedRepos: string[];
   pinnedAiProviders: AiProviderId[];
+  pinnedIdleWidgets: IdleWidgetId[];
+  aiLiveQuotaEnabled: boolean;
   aiBudgets: ProviderBudgets;
   cameraPanelAdded: boolean;
   skippedUpdateVersion: string;
@@ -92,11 +133,17 @@ export type MonitorInfo = {
   scale: number;
 };
 
+export type ShortcutEntryState = {
+  active: boolean;
+  error: string;
+};
+
 export type ShortcutStates = {
   toggle: boolean;
   capture: boolean;
   toggleError: string;
   captureError: string;
+  entries?: Record<string, ShortcutEntryState>;
 };
 
 export type Priority = "low" | "normal" | "high" | "critical";

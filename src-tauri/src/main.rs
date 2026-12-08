@@ -30,7 +30,10 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use crate::preferences::{Preferences, PreferencesState, ShortcutStates, ShortcutsState};
+use crate::preferences::{
+    Preferences, PreferencesState, ShortcutEntryState, ShortcutStates, ShortcutsState,
+    DEFAULT_SHORTCUTS,
+};
 
 pub(crate) const PEEK_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-sync";
 
@@ -44,20 +47,69 @@ struct FileDragPayload {
 }
 
 #[derive(Clone, Copy)]
-enum ShortcutKind {
+enum ShortcutAction {
     Toggle,
-    Capture,
+    CaptureRegion,
+    CaptureFull,
+    CaptureOcr,
+    CaptureColor,
+    CaptureRecord,
+    OpenPanel(&'static str),
+    ToggleMicMute,
+    ToggleMasterMute,
+    ToggleDnd,
+    OpenFloatingNote,
+    OpenFloatingCamera,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    SnapLeft,
+    SnapRight,
+    SnapMaximize,
+    SnapCenter,
 }
 
-fn on_shortcut(app: &AppHandle, kind: ShortcutKind) {
+fn shortcut_action_for_id(id: &str) -> Option<ShortcutAction> {
+    match id {
+        "toggle" => Some(ShortcutAction::Toggle),
+        "captureRegion" => Some(ShortcutAction::CaptureRegion),
+        "captureFull" => Some(ShortcutAction::CaptureFull),
+        "captureOcr" => Some(ShortcutAction::CaptureOcr),
+        "captureColor" => Some(ShortcutAction::CaptureColor),
+        "captureRecord" => Some(ShortcutAction::CaptureRecord),
+        "openMusic" => Some(ShortcutAction::OpenPanel("music")),
+        "openAi" => Some(ShortcutAction::OpenPanel("ai")),
+        "openFiles" => Some(ShortcutAction::OpenPanel("files")),
+        "openClipboard" => Some(ShortcutAction::OpenPanel("clipboard")),
+        "openNotes" => Some(ShortcutAction::OpenPanel("notes")),
+        "openTimer" => Some(ShortcutAction::OpenPanel("timer")),
+        "openControls" => Some(ShortcutAction::OpenPanel("controls")),
+        "openCamera" => Some(ShortcutAction::OpenPanel("camera")),
+        "toggleMicMute" => Some(ShortcutAction::ToggleMicMute),
+        "toggleMasterMute" => Some(ShortcutAction::ToggleMasterMute),
+        "toggleDnd" => Some(ShortcutAction::ToggleDnd),
+        "openFloatingNote" => Some(ShortcutAction::OpenFloatingNote),
+        "openFloatingCamera" => Some(ShortcutAction::OpenFloatingCamera),
+        "mediaPlayPause" => Some(ShortcutAction::MediaPlayPause),
+        "mediaNext" => Some(ShortcutAction::MediaNext),
+        "mediaPrev" => Some(ShortcutAction::MediaPrev),
+        "snapLeft" => Some(ShortcutAction::SnapLeft),
+        "snapRight" => Some(ShortcutAction::SnapRight),
+        "snapMaximize" => Some(ShortcutAction::SnapMaximize),
+        "snapCenter" => Some(ShortcutAction::SnapCenter),
+        _ => None,
+    }
+}
+
+fn on_shortcut(app: &AppHandle, action: ShortcutAction) {
     #[cfg(windows)]
     {
         let hwnds = windows::peek_hwnds(app);
         app.state::<windows::ForegroundTracker>()
             .record_if_external(&hwnds);
     }
-    match kind {
-        ShortcutKind::Toggle => {
+    match action {
+        ShortcutAction::Toggle => {
             app.state::<island::UserHidden>()
                 .0
                 .store(false, Ordering::SeqCst);
@@ -74,8 +126,79 @@ fn on_shortcut(app: &AppHandle, kind: ShortcutKind) {
                 }
             }
         }
-        ShortcutKind::Capture => {
-            capture::begin_region_from_shortcut(app.clone());
+        ShortcutAction::OpenPanel(panel_id) => {
+            app.state::<island::UserHidden>()
+                .0
+                .store(false, Ordering::SeqCst);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = island::show_island_window(&window);
+                let _ = window.emit("peek-visibility", true);
+                let _ = window.emit("open-panel", panel_id);
+            }
+        }
+        ShortcutAction::CaptureRegion => capture::begin_region_from_shortcut(app.clone()),
+        ShortcutAction::CaptureFull => capture::capture_full_from_shortcut(app.clone()),
+        ShortcutAction::CaptureOcr => capture::begin_overlay_from_shortcut(app.clone(), "ocr"),
+        ShortcutAction::CaptureColor => capture::begin_overlay_from_shortcut(app.clone(), "color"),
+        ShortcutAction::CaptureRecord => capture::toggle_record_from_shortcut(app.clone()),
+        ShortcutAction::ToggleMicMute => {
+            system_controls::toggle_mic_mute_from_shortcut(app.clone())
+        }
+        ShortcutAction::ToggleMasterMute => {
+            system_controls::toggle_master_mute_from_shortcut(app.clone())
+        }
+        ShortcutAction::ToggleDnd => {
+            let next_prefs = {
+                let state = app.state::<PreferencesState>();
+                let mut prefs = state.0.lock().unwrap();
+                prefs.do_not_disturb = !prefs.do_not_disturb;
+                prefs.clone()
+            };
+            if let Ok(dir) = app.path().app_config_dir() {
+                let _ = preferences::write_json_atomic(&dir, "preferences.json", &next_prefs);
+            }
+            app.state::<activity::ActivityManager>()
+                .update_policy(next_prefs.privacy_policy());
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.emit("preferences-updated", &next_prefs);
+            }
+        }
+        ShortcutAction::OpenFloatingNote => {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let tools_state = app_clone.state::<std::sync::Arc<tools::ToolsState>>();
+                let _ = floating::open_floating_note(app_clone.clone(), tools_state, None).await;
+            });
+        }
+        ShortcutAction::OpenFloatingCamera => {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = floating::open_floating_camera(app_clone, None, None, None).await;
+            });
+        }
+        ShortcutAction::MediaPlayPause => {
+            #[cfg(windows)]
+            media::trigger_media_action_global(app.clone(), media::MediaAction::PlayPause);
+        }
+        ShortcutAction::MediaNext => {
+            #[cfg(windows)]
+            media::trigger_media_action_global(app.clone(), media::MediaAction::Next);
+        }
+        ShortcutAction::MediaPrev => {
+            #[cfg(windows)]
+            media::trigger_media_action_global(app.clone(), media::MediaAction::Previous);
+        }
+        ShortcutAction::SnapLeft => {
+            let _ = system_controls::snap_active_window(app.clone(), windows::SnapLayout::Left);
+        }
+        ShortcutAction::SnapRight => {
+            let _ = system_controls::snap_active_window(app.clone(), windows::SnapLayout::Right);
+        }
+        ShortcutAction::SnapMaximize => {
+            let _ = system_controls::snap_active_window(app.clone(), windows::SnapLayout::Maximize);
+        }
+        ShortcutAction::SnapCenter => {
+            let _ = system_controls::snap_active_window(app.clone(), windows::SnapLayout::Center);
         }
     }
 }
@@ -85,30 +208,70 @@ pub fn register_shortcuts(app: &AppHandle, prefs: &Preferences) -> ShortcutState
     let _ = gs.unregister_all();
 
     let mut states = ShortcutStates::default();
+    let mut seen_combos: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let register_one = |combo: &str, kind: ShortcutKind| -> (bool, String) {
-        let trimmed = combo.trim();
-        if trimmed.is_empty() {
-            return (false, "Unassigned".into());
-        }
-        match gs.on_shortcut(trimmed, move |app, _sc, event| {
-            if event.state() == ShortcutState::Released {
-                on_shortcut(app, kind);
+    for (id, _) in DEFAULT_SHORTCUTS {
+        let Some(action) = shortcut_action_for_id(id) else {
+            continue;
+        };
+        let raw = prefs
+            .shortcuts
+            .get(*id)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let entry = if raw.is_empty() {
+            ShortcutEntryState {
+                active: false,
+                error: String::new(),
             }
-        }) {
-            Ok(()) => (true, String::new()),
-            Err(err) => (false, err.to_string()),
+        } else {
+            let lower_key = raw.to_ascii_lowercase();
+            if !seen_combos.insert(lower_key) {
+                ShortcutEntryState {
+                    active: false,
+                    error: "Duplicate shortcut".into(),
+                }
+            } else {
+                match gs.on_shortcut(raw, move |app, _sc, event| {
+                    if event.state() == ShortcutState::Released {
+                        on_shortcut(app, action);
+                    }
+                }) {
+                    Ok(()) => ShortcutEntryState {
+                        active: true,
+                        error: String::new(),
+                    },
+                    Err(err) => ShortcutEntryState {
+                        active: false,
+                        error: err.to_string(),
+                    },
+                }
+            }
+        };
+        if *id == "toggle" {
+            states.toggle = entry.active;
+            states.toggle_error = entry.error.clone();
+        } else if *id == "captureRegion" {
+            states.capture = entry.active;
+            states.capture_error = entry.error.clone();
         }
-    };
+        states.entries.insert((*id).to_string(), entry);
+    }
 
-    let (ok, err) = register_one(&prefs.toggle_shortcut, ShortcutKind::Toggle);
-    states.toggle = ok;
-    states.toggle_error = err;
+    states
+}
 
-    let (ok, err) = register_one(&prefs.capture_shortcut, ShortcutKind::Capture);
-    states.capture = ok;
-    states.capture_error = err;
+#[tauri::command]
+fn pause_global_shortcuts(app: AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
 
+#[tauri::command]
+fn resume_global_shortcuts(app: AppHandle) -> ShortcutStates {
+    let prefs = app.state::<PreferencesState>().0.lock().unwrap().clone();
+    let states = register_shortcuts(&app, &prefs);
+    *app.state::<ShortcutsState>().0.lock().unwrap() = states.clone();
     states
 }
 
@@ -220,6 +383,8 @@ fn main() {
             island::get_fullscreen_state,
             island::list_monitors,
             shortcut_available,
+            pause_global_shortcuts,
+            resume_global_shortcuts,
             preferences::get_preferences,
             preferences::save_preferences,
             preferences::shortcut_states,
@@ -231,6 +396,7 @@ fn main() {
             lyrical::get_lyrical_snapshot,
             lyrical::open_in_lyrical,
             shelf::get_shelf,
+            shelf::get_shelf_count,
             shelf::add_shelf_files,
             shelf::pick_shelf_files,
             shelf::remove_shelf_item,
@@ -270,10 +436,12 @@ fn main() {
             capture::stop_recording,
             capture::get_recording_status,
             dev_monitor::get_dev_monitor,
+            dev_monitor::refresh_dev_monitor,
             dev_monitor::watch_dev_monitor,
             dev_monitor::install_claude_statusline,
             dev_monitor::remove_claude_statusline,
             system_controls::get_audio_snapshot,
+            system_controls::get_quick_audio_state,
             system_controls::set_master_volume,
             system_controls::set_master_mute,
             system_controls::set_mic_mute,
@@ -316,9 +484,6 @@ fn main() {
             tools::reset_timer,
             tools::add_reminder,
             tools::remove_reminder,
-            tools::scan_installed_apps,
-            tools::get_app_icons,
-            tools::launch_app,
             #[cfg(windows)]
             media::watch_media,
             #[cfg(windows)]
@@ -395,7 +560,10 @@ fn main() {
                 app.manage(media::start(window.clone()));
                 drop_catcher::start(app.handle().clone());
             }
-            app.manage(dev_monitor::start(app.handle().clone()));
+            app.manage(dev_monitor::start(
+                app.handle().clone(),
+                initial_prefs.ai_live_quota_enabled,
+            ));
 
             let shortcut_states = register_shortcuts(app.handle(), &initial_prefs);
             app.manage(ShortcutsState(std::sync::Mutex::new(shortcut_states)));

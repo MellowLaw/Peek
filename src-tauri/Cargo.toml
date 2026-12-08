@@ -1,6 +1,6 @@
 [package]
 name = "peek"
-version = "0.3.8"
+version = "0.4.0"
 edition = "2021"
 
 [build-dependencies]
@@ -41,6 +41,7 @@ windows = { version = "0.62.2", features = [
   "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
@@ -57,6 +58,7 @@ windows = { version = "0.62.2", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Performance",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",

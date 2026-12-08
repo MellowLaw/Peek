@@ -689,6 +689,11 @@ pub fn get_shelf(state: tauri::State<'_, ShelfState>) -> Vec<ShelfItem> {
 }
 
 #[tauri::command]
+pub fn get_shelf_count(state: tauri::State<'_, ShelfState>) -> usize {
+    state.inner.lock().unwrap().entries.len()
+}
+
+#[tauri::command]
 pub fn add_shelf_files(
     app: AppHandle,
     state: tauri::State<'_, ShelfState>,

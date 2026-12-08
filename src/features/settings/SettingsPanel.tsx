@@ -3,27 +3,45 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowDown,
   ArrowUp,
+  Battery,
   Bell,
   Bot,
+  Calendar,
   Camera,
   Check,
   Clipboard,
   Copy,
+  Cpu,
   Files,
+  MemoryStick,
+  MicOff,
+  Monitor,
+  Moon,
   Music2,
   RefreshCw,
-  Rocket,
+  RotateCcw,
   ScanLine,
   Settings2,
   SlidersHorizontal,
   Sparkles,
   StickyNote,
   Timer,
+  Volume2,
+  X,
 } from "lucide-react";
 import { SmoothSlider } from "../../components/SmoothSlider";
-import { DEFAULT_PANELS, usePreferences } from "../../stores/preferences";
+import { DEFAULT_PANELS, DEFAULT_SHORTCUTS, usePreferences } from "../../stores/preferences";
 import { useUpdater } from "../../stores/updater";
-import type { Accent, AutostartStatus, AutoCloseMode, PanelId, SizePreset } from "../../types/peek";
+import type {
+  Accent,
+  AiProviderId,
+  AutostartStatus,
+  AutoCloseMode,
+  IdleWidgetId,
+  PanelId,
+  ShortcutId,
+  SizePreset,
+} from "../../types/peek";
 
 type LocalApiStatus = {
   enabled: boolean;
@@ -42,7 +60,6 @@ const PANEL_META: Record<PanelId, { label: string; icon: typeof Music2 }> = {
   clipboard: { label: "Clipboard", icon: Clipboard },
   timer: { label: "Timer", icon: Timer },
   notes: { label: "Notes", icon: StickyNote },
-  launcher: { label: "Launcher", icon: Rocket },
   notifications: { label: "Alerts", icon: Bell },
   settings: { label: "Settings", icon: Settings2 },
 };
@@ -83,6 +100,135 @@ export function SettingSwitch({
   );
 }
 
+const IDLE_PIN_OPTIONS: { id: IdleWidgetId; label: string; icon: typeof Cpu }[] = [
+  { id: "date", label: "Date", icon: Calendar },
+  { id: "cpu", label: "CPU %", icon: Cpu },
+  { id: "gpu", label: "GPU %", icon: Monitor },
+  { id: "ram", label: "RAM %", icon: MemoryStick },
+  { id: "battery", label: "Battery", icon: Battery },
+  { id: "volume", label: "Volume", icon: Volume2 },
+  { id: "mic", label: "Mic", icon: MicOff },
+  { id: "alerts", label: "Alerts", icon: Bell },
+  { id: "dnd", label: "DND", icon: Moon },
+  { id: "files", label: "Files", icon: Files },
+];
+
+const AI_PIN_OPTIONS: { id: AiProviderId; label: string }[] = [
+  { id: "claude", label: "Claude" },
+  { id: "gemini", label: "Gemini" },
+  { id: "codex", label: "Codex" },
+];
+
+const SHORTCUT_GROUPS: { title: string; items: { id: ShortcutId; label: string }[] }[] = [
+  {
+    title: "Notch & Capture",
+    items: [
+      { id: "toggle", label: "Toggle Peek" },
+      { id: "captureRegion", label: "Region Screenshot" },
+      { id: "captureFull", label: "Full Display Screenshot" },
+      { id: "captureOcr", label: "OCR Text Capture" },
+      { id: "captureColor", label: "Color Picker" },
+      { id: "captureRecord", label: "Screen Record (Start/Stop)" },
+    ],
+  },
+  {
+    title: "Open Panels",
+    items: [
+      { id: "openMusic", label: "Open Music" },
+      { id: "openAi", label: "Open AI Usage" },
+      { id: "openFiles", label: "Open Files Shelf" },
+      { id: "openClipboard", label: "Open Clipboard" },
+      { id: "openNotes", label: "Open Notes" },
+      { id: "openTimer", label: "Open Timer" },
+      { id: "openControls", label: "Open Controls" },
+      { id: "openCamera", label: "Open Camera" },
+    ],
+  },
+  {
+    title: "Quick Actions",
+    items: [
+      { id: "toggleMicMute", label: "Mute / Unmute Mic" },
+      { id: "toggleMasterMute", label: "Mute / Unmute Audio" },
+      { id: "toggleDnd", label: "Toggle Do Not Disturb" },
+      { id: "openFloatingNote", label: "Pop-out Floating Note" },
+      { id: "openFloatingCamera", label: "Pop-out Floating Camera" },
+    ],
+  },
+  {
+    title: "Media & Window Snap",
+    items: [
+      { id: "mediaPlayPause", label: "Media Play / Pause" },
+      { id: "mediaNext", label: "Media Next Track" },
+      { id: "mediaPrev", label: "Media Previous Track" },
+      { id: "snapLeft", label: "Snap Window Left" },
+      { id: "snapRight", label: "Snap Window Right" },
+      { id: "snapMaximize", label: "Maximize Window" },
+      { id: "snapCenter", label: "Center Window" },
+    ],
+  },
+];
+
+function keyEventToCombo(e: KeyboardEvent): string | null {
+  const modCodes = new Set([
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "ShiftLeft",
+    "ShiftRight",
+    "MetaLeft",
+    "MetaRight",
+  ]);
+  if (modCodes.has(e.code)) return null;
+
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super");
+  if (mods.length === 0) return null;
+
+  let main: string | null = null;
+  if (/^Key[A-Z]$/.test(e.code)) {
+    main = e.code.slice(3);
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    main = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    main = e.code;
+  } else {
+    const map: Record<string, string> = {
+      Space: "Space",
+      Tab: "Tab",
+      Enter: "Enter",
+      Backspace: "Backspace",
+      Delete: "Delete",
+      Insert: "Insert",
+      Home: "Home",
+      End: "End",
+      PageUp: "PageUp",
+      PageDown: "PageDown",
+      ArrowUp: "Up",
+      ArrowDown: "Down",
+      ArrowLeft: "Left",
+      ArrowRight: "Right",
+      Minus: "Minus",
+      Equal: "Equal",
+      BracketLeft: "BracketLeft",
+      BracketRight: "BracketRight",
+      Backslash: "Backslash",
+      Semicolon: "Semicolon",
+      Quote: "Quote",
+      Comma: "Comma",
+      Period: "Period",
+      Slash: "Slash",
+      Backquote: "Backquote",
+    };
+    main = map[e.code] ?? null;
+  }
+  if (!main) return null;
+  return [...mods, main].join("+");
+}
+
 function Keycaps({ combo }: { combo: string }) {
   const parts = combo
     .split("+")
@@ -104,8 +250,7 @@ export function SettingsPanel() {
   const { preferences, ready, saving, error, monitors, shortcuts, load, save } = usePreferences();
   const updater = useUpdater();
   const [tab, setTab] = useState<"island" | "shortcuts" | "privacy">("island");
-  const [toggleKey, setToggleKey] = useState(preferences.toggleShortcut);
-  const [capKey, setCapKey] = useState(preferences.captureShortcut);
+  const [recordingId, setRecordingId] = useState<ShortcutId | null>(null);
   const [apiPortText, setApiPortText] = useState(String(preferences.localApiPort));
   const [apiStatus, setApiStatus] = useState<LocalApiStatus | null>(null);
   const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
@@ -120,10 +265,70 @@ export function SettingsPanel() {
   }, [preferences.hoverDelayMs]);
 
   useEffect(() => {
-    setToggleKey(preferences.toggleShortcut);
-    setCapKey(preferences.captureShortcut);
     setApiPortText(String(preferences.localApiPort));
-  }, [preferences.toggleShortcut, preferences.captureShortcut, preferences.localApiPort]);
+  }, [preferences.localApiPort]);
+
+  const stopRecording = useCallback(() => {
+    setRecordingId(null);
+    void invoke("resume_global_shortcuts").catch(() => {});
+  }, []);
+
+  const startRecording = useCallback((id: ShortcutId) => {
+    void invoke("pause_global_shortcuts").catch(() => {});
+    setRecordingId(id);
+  }, []);
+
+  useEffect(() => {
+    if (!recordingId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        stopRecording();
+        return;
+      }
+      if (
+        (e.key === "Backspace" || e.key === "Delete") &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey
+      ) {
+        const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [recordingId]: "" };
+        setRecordingId(null);
+        void save({
+          shortcuts: nextMap,
+          toggleShortcut: nextMap.toggle,
+          captureShortcut: nextMap.captureRegion,
+        }).then(() => flash("Shortcut cleared"));
+        return;
+      }
+      const combo = keyEventToCombo(e);
+      if (!combo) return;
+      const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [recordingId]: combo };
+      setRecordingId(null);
+      void save({
+        shortcuts: nextMap,
+        toggleShortcut: nextMap.toggle,
+        captureShortcut: nextMap.captureRegion,
+      }).then((ok) => {
+        if (ok) flash(`Bound ${combo}`);
+      });
+    };
+    const onBlur = () => stopRecording();
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [recordingId, preferences.shortcuts, save, stopRecording]);
+
+  useEffect(() => {
+    return () => {
+      void invoke("resume_global_shortcuts").catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     void invoke<LocalApiStatus>("get_local_api_status")
@@ -169,12 +374,40 @@ export function SettingsPanel() {
     void save({ enabledPanels: enabled });
   }
 
-  async function applyShortcuts() {
+  async function updateShortcut(id: ShortcutId, combo: string) {
+    const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [id]: combo };
     const ok = await save({
-      toggleShortcut: toggleKey,
-      captureShortcut: capKey,
+      shortcuts: nextMap,
+      toggleShortcut: nextMap.toggle,
+      captureShortcut: nextMap.captureRegion,
     });
-    if (ok) flash("Shortcuts updated");
+    if (ok) flash(combo ? `Updated to ${combo}` : "Shortcut cleared");
+  }
+
+  async function resetAllShortcuts() {
+    const ok = await save({
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+      toggleShortcut: DEFAULT_SHORTCUTS.toggle,
+      captureShortcut: DEFAULT_SHORTCUTS.captureRegion,
+    });
+    if (ok) flash("Default shortcuts restored");
+  }
+
+  function toggleIdleWidget(id: IdleWidgetId) {
+    const current = preferences.pinnedIdleWidgets ?? [];
+    const exists = current.includes(id);
+    if (!exists && current.length >= 6) {
+      flash("Max 6 idle widgets pinned");
+      return;
+    }
+    const next = exists ? current.filter((w) => w !== id) : [...current, id];
+    void save({ pinnedIdleWidgets: next });
+  }
+
+  function toggleAiPin(id: AiProviderId) {
+    const current = preferences.pinnedAiProviders ?? [];
+    const next = current.includes(id) ? current.filter((p) => p !== id) : [...current, id];
+    void save({ pinnedAiProviders: next });
   }
 
   async function applyApiPort() {
@@ -512,6 +745,52 @@ export function SettingsPanel() {
 
           <div className="bento-tile set-card">
             <div className="set-card-head">
+              <span>Idle Pill Pins</span>
+              <span className="set-sub-label">
+                {(preferences.pinnedIdleWidgets?.length ?? 0) +
+                  (preferences.pinnedAiProviders?.length ?? 0)}{" "}
+                pinned
+              </span>
+            </div>
+            <div className="set-pins-grid">
+              {IDLE_PIN_OPTIONS.map((opt) => {
+                const Icon = opt.icon;
+                const active = (preferences.pinnedIdleWidgets ?? []).includes(opt.id);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={"set-pin-chip" + (active ? " is-on" : "")}
+                    aria-pressed={active}
+                    disabled={!ready || saving}
+                    onClick={() => toggleIdleWidget(opt.id)}
+                  >
+                    <Icon size={11} />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+              {AI_PIN_OPTIONS.map((opt) => {
+                const active = (preferences.pinnedAiProviders ?? []).includes(opt.id);
+                return (
+                  <button
+                    key={`ai-${opt.id}`}
+                    type="button"
+                    className={"set-pin-chip" + (active ? " is-on" : "")}
+                    aria-pressed={active}
+                    disabled={!ready || saving}
+                    onClick={() => toggleAiPin(opt.id)}
+                  >
+                    <Bot size={11} />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="bento-tile set-card">
+            <div className="set-card-head">
               <span>Visible Tools & Order</span>
               <span className="set-sub-label">
                 {preferences.enabledPanels.length} active
@@ -569,54 +848,96 @@ export function SettingsPanel() {
 
       {tab === "shortcuts" && (
         <div className="settings-stack">
-          <div className="settings-bento-row">
-            <div className="bento-tile set-card">
-              <div className="set-card-head">
-                <span>Toggle Peek</span>
-                <span className={"set-pill " + (shortcuts.toggle ? "is-ok" : "is-warn")}>
-                  {shortcuts.toggle ? "Active" : "Conflict"}
-                </span>
-              </div>
-              <Keycaps combo={toggleKey} />
-              <input
-                type="text"
-                aria-label="Toggle Peek shortcut"
-                value={toggleKey}
-                onChange={(e) => setToggleKey(e.target.value)}
-              />
-              {!shortcuts.toggle && shortcuts.toggleError && (
-                <div className="set-sub-label">{shortcuts.toggleError}</div>
-              )}
-            </div>
-
-            <div className="bento-tile set-card">
-              <div className="set-card-head">
-                <span>Capture Bar (Region)</span>
-                <span className={"set-pill " + (shortcuts.capture ? "is-ok" : "is-warn")}>
-                  {shortcuts.capture ? "Active" : "Conflict"}
-                </span>
-              </div>
-              <Keycaps combo={capKey} />
-              <input
-                type="text"
-                aria-label="Region screenshot shortcut"
-                value={capKey}
-                onChange={(e) => setCapKey(e.target.value)}
-              />
-              {!shortcuts.capture && shortcuts.captureError && (
-                <div className="set-sub-label">{shortcuts.captureError}</div>
-              )}
-            </div>
+          <div className="set-shortcuts-toolbar">
+            <span className="set-sub-label">
+              Click any shortcut and press a combo (e.g. Ctrl+Alt+K). Esc cancels, Backspace clears.
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={!ready || saving}
+              onClick={() => void resetAllShortcuts()}
+            >
+              <RotateCcw size={11} />
+              <span>Reset defaults</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            className="btn primary"
-            disabled={!ready || saving}
-            onClick={() => void applyShortcuts()}
-          >
-            Save shortcuts
-          </button>
+          {SHORTCUT_GROUPS.map((group) => (
+            <div key={group.title} className="bento-tile set-card">
+              <div className="set-card-head">
+                <span>{group.title}</span>
+              </div>
+              <div className="set-shortcut-list">
+                {group.items.map((item) => {
+                  const combo =
+                    preferences.shortcuts?.[item.id] ?? DEFAULT_SHORTCUTS[item.id] ?? "";
+                  const defaultCombo = DEFAULT_SHORTCUTS[item.id];
+                  const entry = shortcuts.entries?.[item.id];
+                  const isRecording = recordingId === item.id;
+                  const hasError = Boolean(combo && entry && !entry.active && entry.error);
+                  const isActive = Boolean(combo && entry?.active);
+                  const isCustom = combo !== defaultCombo;
+                  return (
+                    <div key={item.id} className="set-shortcut-row">
+                      <div className="set-shortcut-meta">
+                        <span className="set-shortcut-name">{item.label}</span>
+                        {hasError && (
+                          <span className="set-shortcut-err" title={entry?.error}>
+                            {entry?.error}
+                          </span>
+                        )}
+                      </div>
+                      <div className="set-shortcut-controls">
+                        <button
+                          type="button"
+                          className={
+                            "set-recorder-btn" +
+                            (isRecording ? " is-recording" : "") +
+                            (hasError ? " is-conflict" : isActive ? " is-ok" : "")
+                          }
+                          disabled={!ready || saving}
+                          onClick={() =>
+                            isRecording ? stopRecording() : startRecording(item.id)
+                          }
+                        >
+                          {isRecording ? (
+                            <span className="set-recording-label">Press keys…</span>
+                          ) : (
+                            <Keycaps combo={combo} />
+                          )}
+                        </button>
+                        {combo && !isRecording && (
+                          <button
+                            type="button"
+                            className="set-order-btn"
+                            title="Clear shortcut"
+                            aria-label={`Clear ${item.label} shortcut`}
+                            disabled={saving}
+                            onClick={() => void updateShortcut(item.id, "")}
+                          >
+                            <X size={10} />
+                          </button>
+                        )}
+                        {isCustom && !isRecording && (
+                          <button
+                            type="button"
+                            className="set-order-btn"
+                            title={`Reset to ${defaultCombo || "Unset"}`}
+                            aria-label={`Reset ${item.label} shortcut`}
+                            disabled={saving}
+                            onClick={() => void updateShortcut(item.id, defaultCombo)}
+                          >
+                            <RotateCcw size={10} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

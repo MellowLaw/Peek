@@ -1135,6 +1135,65 @@ pub async fn control_media(
     }
 }
 
+/// Trigger a global media transport action even when the Music panel is closed.
+pub fn trigger_media_action_global(app: tauri::AppHandle, action: MediaAction) {
+    tauri::async_runtime::spawn(async move {
+        let existing = app
+            .try_state::<MediaState>()
+            .and_then(|s| s.current.lock().unwrap().clone().map(|a| a.session));
+        let session = match existing {
+            Some(s) => Some(s),
+            None => {
+                if let Ok(req) = SessionManager::RequestAsync() {
+                    if let Ok(Ok(mgr)) =
+                        tokio::time::timeout(REQUEST_TIMEOUT, req.into_future()).await
+                    {
+                        mgr.GetCurrentSession().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(session) = session else {
+            return;
+        };
+        let Ok(info) = session.GetPlaybackInfo() else {
+            return;
+        };
+        let Ok(controls) = info.Controls() else {
+            return;
+        };
+        let playing = info.PlaybackStatus().ok() == Some(PlaybackStatus::Playing);
+        let op = match action {
+            MediaAction::Previous if controls.IsPreviousEnabled().unwrap_or(false) => {
+                session.TrySkipPreviousAsync()
+            }
+            MediaAction::Next if controls.IsNextEnabled().unwrap_or(false) => {
+                session.TrySkipNextAsync()
+            }
+            MediaAction::PlayPause if controls.IsPlayPauseToggleEnabled().unwrap_or(false) => {
+                session.TryTogglePlayPauseAsync()
+            }
+            MediaAction::PlayPause if playing && controls.IsPauseEnabled().unwrap_or(false) => {
+                session.TryPauseAsync()
+            }
+            MediaAction::PlayPause if !playing && controls.IsPlayEnabled().unwrap_or(false) => {
+                session.TryPlayAsync()
+            }
+            _ => return,
+        };
+        if let Ok(operation) = op {
+            let _ = tokio::time::timeout(REQUEST_TIMEOUT, operation.into_future()).await;
+            if let Some(st) = app.try_state::<MediaState>() {
+                st.wake.notify_one();
+            }
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn seek_media(
     state: tauri::State<'_, MediaState>,

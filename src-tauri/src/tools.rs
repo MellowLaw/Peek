@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -118,13 +118,6 @@ pub struct TimerSnapshot {
     pub reminders: Vec<ReminderItem>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstalledApp {
-    pub name: String,
-    pub path: String,
-}
-
 struct TimerInner {
     running: bool,
     paused: bool,
@@ -157,7 +150,6 @@ pub struct ToolsState {
     notes: Mutex<NotesStoreData>,
     timer: Arc<Mutex<TimerInner>>,
     timer_wake: Arc<Notify>,
-    app_icons: Mutex<HashMap<String, Option<String>>>,
     app_handle: AppHandle,
 }
 
@@ -416,7 +408,6 @@ impl ToolsState {
             notes: Mutex::new(notes_data),
             timer: Arc::new(Mutex::new(TimerInner::default())),
             timer_wake: Arc::new(Notify::new()),
-            app_icons: Mutex::new(HashMap::new()),
             app_handle: app.clone(),
         });
 
@@ -1123,169 +1114,16 @@ pub fn remove_reminder(state: State<'_, Arc<ToolsState>>, id: String) -> TimerSn
     state.timer_snapshot()
 }
 
-fn start_menu_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(pd).join("Microsoft\\Windows\\Start Menu\\Programs"));
-    }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(ad).join("Microsoft\\Windows\\Start Menu\\Programs"));
-    }
-    roots
-}
-
-#[tauri::command]
-pub async fn scan_installed_apps() -> Vec<InstalledApp> {
-    tokio::task::spawn_blocking(|| {
-        let mut seen = HashSet::new();
-        let mut apps = Vec::new();
-        let mut stack = start_menu_roots();
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-                {
-                    let name = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let lower = name.to_lowercase();
-                    if name.is_empty()
-                        || lower.starts_with("uninstall")
-                        || lower.contains("readme")
-                        || lower.contains("help")
-                    {
-                        continue;
-                    }
-                    if seen.insert(lower) {
-                        apps.push(InstalledApp {
-                            name,
-                            path: p.to_string_lossy().to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        apps
-    })
-    .await
-    .unwrap_or_default()
-}
-
-fn is_allowed_shortcut_path(candidate: &Path) -> Result<PathBuf, String> {
-    if candidate
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_none_or(|e| !e.eq_ignore_ascii_case("lnk"))
-    {
-        return Err("Only Start Menu application shortcuts are supported".into());
-    }
-    let canon = fs::canonicalize(candidate).map_err(|_| "Shortcut does not exist".to_string())?;
-    let allowed = start_menu_roots()
-        .into_iter()
-        .filter_map(|r| fs::canonicalize(r).ok())
-        .any(|root| canon.starts_with(&root));
-    if !allowed {
-        return Err("Shortcut path is outside Start Menu roots".into());
-    }
-    Ok(canon)
-}
-
-#[tauri::command]
-pub async fn get_app_icons(
-    state: State<'_, Arc<ToolsState>>,
-    paths: Vec<String>,
-) -> Result<HashMap<String, String>, String> {
-    const MAX_ICON_BATCH: usize = 32;
-    let mut result = HashMap::new();
-    let mut missing: Vec<(String, PathBuf)> = Vec::new();
-
-    {
-        let cache = state.app_icons.lock().unwrap();
-        for raw in paths.into_iter().take(MAX_ICON_BATCH) {
-            if let Some(cached) = cache.get(&raw) {
-                if let Some(url) = cached {
-                    result.insert(raw, url.clone());
-                }
-                continue;
-            }
-            if let Ok(canon) = is_allowed_shortcut_path(Path::new(&raw)) {
-                missing.push((raw, canon));
-            }
-        }
-    }
-
-    if missing.is_empty() {
-        return Ok(result);
-    }
-
-    #[cfg(windows)]
-    let extracted = tokio::task::spawn_blocking(move || {
-        missing
-            .into_iter()
-            .map(|(raw, canon)| {
-                let icon = crate::shelf::extract_shell_icon_data_url(&canon, 64, true);
-                (raw, icon)
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    #[cfg(not(windows))]
-    let extracted: Vec<(String, Option<String>)> = Vec::new();
-
-    let mut cache = state.app_icons.lock().unwrap();
-    for (raw, icon) in extracted {
-        if let Some(url) = &icon {
-            result.insert(raw.clone(), url.clone());
-        }
-        cache.insert(raw, icon);
-    }
-    Ok(result)
-}
-
-#[tauri::command]
-pub fn launch_app(path: String) -> Result<(), String> {
-    let canon = is_allowed_shortcut_path(Path::new(&path))?;
-    #[cfg(windows)]
-    return crate::windows::shell_launch_path(&canon);
-    #[cfg(not(windows))]
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
 
     #[test]
-    fn formats_countdown_timer_and_enforces_launcher_guards() {
+    fn formats_countdown_timer() {
         assert_eq!(format_mm_ss(0), "00:00");
         assert_eq!(format_mm_ss(1500), "25:00");
         assert_eq!(format_mm_ss(65), "01:05");
-
-        let dir = TempDir::new().unwrap();
-        let exe_file = dir.path().join("bad.exe");
-        fs::write(&exe_file, b"mz").unwrap();
-        assert!(is_allowed_shortcut_path(&exe_file).is_err());
-        assert!(launch_app(exe_file.to_string_lossy().to_string()).is_err());
-
-        let outside_lnk = dir.path().join("outside.lnk");
-        fs::write(&outside_lnk, b"lnk").unwrap();
-        assert!(is_allowed_shortcut_path(&outside_lnk).is_err());
-        assert!(launch_app(outside_lnk.to_string_lossy().to_string()).is_err());
     }
 
     #[test]

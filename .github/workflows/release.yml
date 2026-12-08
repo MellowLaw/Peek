@@ -51,9 +51,11 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - Fixed delayed black box flash when exiting fullscreen mode via paint-gated HWND region reveal (`reveal_island_region` waits for two painted frames after waking from `SW_HIDE`)
-            - Removed WebView2 low-memory GPU tile eviction while hidden so Chromium keeps its transparent compositor surface warm across fullscreen transitions
-            - Prevented outgoing pill region from widening when transitioning into `Hidden` mode
+            - **Native Windows GPU Stats**: Replaced Network stats in Controls with real-time DXGI + PDH GPU utilization, VRAM readout, and sparkline (works across NVIDIA, AMD, and Intel with zero child processes)
+            - **26 Customizable Global Shortcuts**: Click-to-record keybinder in Settings → Shortcuts with sensible defaults, conflict detection, Clear, per-action Reset, and Reset defaults
+            - **Configurable Idle Pill Pins**: Pin compact `Date`, `CPU %`, `GPU %`, `RAM %`, `Battery`, `Volume`, `Mic`, `Alerts`, `DND`, `Files`, and AI quota rings beside the clock in Settings → Notch (zero polling for unpinned sensors)
+            - **Opt-in Live AI Quota Sync & Clean Empty States**: Real-time quota sync for Codex (`wham/usage`), Claude (`statusLine` + opt-in OAuth usage), and Antigravity (`agy usage --json`), plus clean empty/undetected states when AI tools aren't installed
+            - **Removed Launcher Tab**: Streamlined the notch navigation bar and cleaned up Start Menu scanning
 
             ### How to Download & Install
 

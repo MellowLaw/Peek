@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::{path::Path, sync::Mutex, time::Instant};
+use std::{collections::HashMap, path::Path, sync::Mutex};
 use tauri::{AppHandle, Manager, State};
 
 use crate::windows::SnapLayout;
@@ -55,6 +55,16 @@ pub struct BrightnessDisplay {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickAudioState {
+    pub master_available: bool,
+    pub master_volume: u32,
+    pub master_muted: bool,
+    pub mic_available: bool,
+    pub mic_muted: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemMetrics {
     pub cpu_percent: f32,
     pub ram_used_gb: f64,
@@ -63,10 +73,39 @@ pub struct SystemMetrics {
     pub battery_present: bool,
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
-    pub net_down_kbps: f64,
-    pub net_up_kbps: f64,
+    pub gpu_available: bool,
+    pub gpu_name: String,
+    pub gpu_percent: f32,
+    pub gpu_vram_used_gb: f64,
+    pub gpu_vram_total_gb: f64,
+    pub gpu_vram_percent: u32,
     pub computer_name: String,
     pub uptime_minutes: u64,
+}
+
+#[cfg(windows)]
+struct GpuPdhSampler {
+    name: String,
+    luid_tag: String,
+    dedicated_vram_bytes: u64,
+    shared_vram_bytes: u64,
+    query: isize,
+    engine_counter: isize,
+    dedicated_counter: isize,
+    shared_counter: isize,
+}
+
+#[cfg(windows)]
+impl Drop for GpuPdhSampler {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Performance::PdhCloseQuery(
+                    windows::Win32::System::Performance::PDH_HQUERY(self.query as _),
+                );
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,9 +113,10 @@ struct MetricsSampler {
     prev_idle: u64,
     prev_kernel: u64,
     prev_user: u64,
-    prev_in_octets: u64,
-    prev_out_octets: u64,
-    prev_at: Option<Instant>,
+    #[cfg(windows)]
+    gpu_init_attempted: bool,
+    #[cfg(windows)]
+    gpu: Option<GpuPdhSampler>,
 }
 
 pub struct SystemMetricsState(Mutex<MetricsSampler>);
@@ -386,6 +426,75 @@ fn read_audio_snapshot_win() -> Result<AudioSnapshot, String> {
     })
 }
 
+#[cfg(windows)]
+fn read_quick_audio_state_win() -> Result<QuickAudioState, String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eCapture, eCommunications, eConsole, eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator,
+        MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    let pick_default = |enumerator: &IMMDeviceEnumerator, flow| -> Option<IMMDevice> {
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if let Ok(dev) = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) } {
+                return Some(dev);
+            }
+        }
+        None
+    };
+
+    with_com_mta(|| unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let (master_available, master_volume, master_muted) =
+            if let Some(dev) = pick_default(&enumerator, eRender) {
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let lvl = vol.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                    let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    (true, (lvl * 100.0).round().clamp(0.0, 100.0) as u32, muted)
+                } else {
+                    (false, 0, false)
+                }
+            } else {
+                (false, 0, false)
+            };
+        let (mic_available, mic_muted) = if let Some(dev) = pick_default(&enumerator, eCapture) {
+            if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                (true, muted)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        Ok(QuickAudioState {
+            master_available,
+            master_volume,
+            master_muted,
+            mic_available,
+            mic_muted,
+        })
+    })
+}
+
+#[tauri::command]
+pub async fn get_quick_audio_state() -> Result<QuickAudioState, String> {
+    #[cfg(windows)]
+    return tokio::task::spawn_blocking(read_quick_audio_state_win)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    Ok(QuickAudioState {
+        master_available: false,
+        master_volume: 0,
+        master_muted: false,
+        mic_available: false,
+        mic_muted: false,
+    })
+}
+
 #[tauri::command]
 pub async fn get_audio_snapshot() -> Result<AudioSnapshot, String> {
     #[cfg(windows)]
@@ -546,6 +655,72 @@ pub async fn set_mic_mute(muted: bool) -> Result<(), String> {
         let _ = muted;
         Ok(())
     }
+}
+
+pub fn toggle_mic_mute_from_shortcut(app: AppHandle) {
+    #[cfg(windows)]
+    tauri::async_runtime::spawn(async move {
+        let res = tokio::task::spawn_blocking(|| -> Result<bool, String> {
+            let cur = read_quick_audio_state_win()?;
+            if !cur.mic_available {
+                return Err("No microphone available".into());
+            }
+            let next = !cur.mic_muted;
+            set_mic_mute_win(next)?;
+            Ok(next)
+        })
+        .await;
+        if let Ok(Ok(muted)) = res {
+            app.state::<crate::activity::ActivityManager>()
+                .push_activity(
+                    "Controls",
+                    if muted { "Mic muted" } else { "Mic live" },
+                    String::new(),
+                    crate::activity::Priority::Normal,
+                    2200,
+                    Some("controls"),
+                    false,
+                    false,
+                );
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
+pub fn toggle_master_mute_from_shortcut(app: AppHandle) {
+    #[cfg(windows)]
+    tauri::async_runtime::spawn(async move {
+        let res = tokio::task::spawn_blocking(|| -> Result<bool, String> {
+            let cur = read_quick_audio_state_win()?;
+            if !cur.master_available {
+                return Err("No audio output available".into());
+            }
+            let next = !cur.master_muted;
+            let _ = set_master_mute_win(next)?;
+            Ok(next)
+        })
+        .await;
+        if let Ok(Ok(muted)) = res {
+            app.state::<crate::activity::ActivityManager>()
+                .push_activity(
+                    "Controls",
+                    if muted {
+                        "Audio muted"
+                    } else {
+                        "Audio unmuted"
+                    },
+                    String::new(),
+                    crate::activity::Priority::Normal,
+                    2200,
+                    Some("controls"),
+                    false,
+                    false,
+                );
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 #[tauri::command]
@@ -1121,14 +1296,248 @@ fn filetime_u64(ft: windows::Win32::Foundation::FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
+/// Format a DXGI `AdapterLuid` into the lowercase tag used inside Windows PDH GPU instance names.
+pub(crate) fn format_luid_tag(high: i32, low: u32) -> String {
+    format!("luid_0x{:08x}_0x{:08x}", high as u32, low)
+}
+
+/// Aggregate PDH `\GPU Engine(*)\Utilization Percentage` samples matching `luid_tag`.
+/// Sums utilization per hardware engine across processes, then returns the maximum active engine %
+/// (matching Windows Task Manager's GPU utilization calculation).
+pub(crate) fn aggregate_gpu_engine_utilization(items: &[(&str, f64)], luid_tag: &str) -> f32 {
+    let needle = luid_tag.to_ascii_lowercase();
+    let mut per_engine: HashMap<String, f64> = HashMap::new();
+    for (name, val) in items {
+        if !val.is_finite() || *val < 0.0 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            continue;
+        }
+        // Strip leading `pid_<N>_` so all processes sharing the same physical engine accumulate together.
+        let engine_key = if let Some(idx) = lower.find("luid_") {
+            lower[idx..].to_string()
+        } else {
+            lower
+        };
+        *per_engine.entry(engine_key).or_insert(0.0) += *val;
+    }
+    let peak = per_engine.values().copied().fold(0.0_f64, f64::max);
+    peak.clamp(0.0, 100.0) as f32
+}
+
+/// Aggregate PDH `\GPU Adapter Memory(*)\Dedicated Usage` (or `Shared Usage`) bytes for `luid_tag`.
+pub(crate) fn aggregate_gpu_vram_bytes(items: &[(&str, f64)], luid_tag: &str) -> u64 {
+    let needle = luid_tag.to_ascii_lowercase();
+    let mut total = 0.0_f64;
+    for (name, val) in items {
+        if !val.is_finite() || *val <= 0.0 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !needle.is_empty() && !lower.contains(&needle) {
+            continue;
+        }
+        total += *val;
+    }
+    total.round().max(0.0) as u64
+}
+
+#[cfg(windows)]
+fn init_gpu_sampler() -> Option<GpuPdhSampler> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+    use windows::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW, PDH_HCOUNTER,
+        PDH_HQUERY,
+    };
+
+    let (name, luid_tag, dedicated_vram_bytes, shared_vram_bytes) = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<(String, String, u64, u64)> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let raw_desc: [u16; 128] = desc.Description;
+            let end = raw_desc
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(raw_desc.len());
+            let gpu_name = String::from_utf16_lossy(&raw_desc[..end])
+                .trim()
+                .to_string();
+            let tag = format_luid_tag(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+            let ded = desc.DedicatedVideoMemory as u64;
+            let shd = desc.SharedSystemMemory as u64;
+            let replace = match &best {
+                None => true,
+                Some((_, _, prev_ded, _)) => ded > *prev_ded,
+            };
+            if replace {
+                best = Some((
+                    if gpu_name.is_empty() {
+                        "GPU".into()
+                    } else {
+                        gpu_name
+                    },
+                    tag,
+                    ded,
+                    shd,
+                ));
+            }
+            let _: DXGI_ADAPTER_DESC1 = desc;
+        }
+        best?
+    };
+
+    unsafe {
+        let mut query = PDH_HQUERY::default();
+        if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query.0.is_null() {
+            return None;
+        }
+        let mut engine_counter = PDH_HCOUNTER::default();
+        let mut dedicated_counter = PDH_HCOUNTER::default();
+        let mut shared_counter = PDH_HCOUNTER::default();
+
+        let eng_path = HSTRING::from(r"\GPU Engine(*)\Utilization Percentage");
+        let ded_path = HSTRING::from(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let shd_path = HSTRING::from(r"\GPU Adapter Memory(*)\Shared Usage");
+
+        let eng_ok = PdhAddEnglishCounterW(query, &eng_path, 0, &mut engine_counter) == 0;
+        let ded_ok = PdhAddEnglishCounterW(query, &ded_path, 0, &mut dedicated_counter) == 0;
+        let shd_ok = PdhAddEnglishCounterW(query, &shd_path, 0, &mut shared_counter) == 0;
+        if !eng_ok && !ded_ok && !shd_ok {
+            let _ = PdhCloseQuery(query);
+            return None;
+        }
+        let _ = PdhCollectQueryData(query);
+        Some(GpuPdhSampler {
+            name,
+            luid_tag,
+            dedicated_vram_bytes,
+            shared_vram_bytes,
+            query: query.0 as isize,
+            engine_counter: if eng_ok { engine_counter.0 as isize } else { 0 },
+            dedicated_counter: if ded_ok {
+                dedicated_counter.0 as isize
+            } else {
+                0
+            },
+            shared_counter: if shd_ok { shared_counter.0 as isize } else { 0 },
+        })
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_pdh_double_array(counter_raw: isize) -> Vec<(String, f64)> {
+    use windows::Win32::System::Performance::{
+        PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER,
+    };
+
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    const MAX_PDH_BUFFER: u32 = 16 * 1024 * 1024;
+
+    if counter_raw == 0 {
+        return Vec::new();
+    }
+    let counter = PDH_HCOUNTER(counter_raw as _);
+    let mut buf_size = 0u32;
+    let mut item_count = 0u32;
+    let status = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buf_size,
+        &mut item_count,
+        None,
+    );
+    if (status != PDH_MORE_DATA && status != 0) || buf_size == 0 || buf_size > MAX_PDH_BUFFER {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; buf_size as usize];
+    let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+    let status2 = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buf_size,
+        &mut item_count,
+        Some(ptr),
+    );
+    if status2 != 0 || item_count == 0 {
+        return Vec::new();
+    }
+    let slice = std::slice::from_raw_parts(ptr, item_count as usize);
+    let mut out = Vec::with_capacity(slice.len());
+    for item in slice {
+        if item.FmtValue.CStatus != 0 {
+            continue;
+        }
+        let name = item.szName.to_string().unwrap_or_default();
+        let val = item.FmtValue.Anonymous.doubleValue;
+        out.push((name, val));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn sample_gpu(gpu: &GpuPdhSampler) -> (f32, f64, f64, u32) {
+    use windows::Win32::System::Performance::{PdhCollectQueryData, PDH_HQUERY};
+
+    unsafe {
+        if gpu.query == 0 {
+            return (0.0, 0.0, 0.0, 0);
+        }
+        if PdhCollectQueryData(PDH_HQUERY(gpu.query as _)) != 0 {
+            return (0.0, 0.0, 0.0, 0);
+        }
+        let eng_raw = read_pdh_double_array(gpu.engine_counter);
+        let eng_refs: Vec<(&str, f64)> = eng_raw.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+        let gpu_pct = aggregate_gpu_engine_utilization(&eng_refs, &gpu.luid_tag);
+
+        let use_shared = gpu.dedicated_vram_bytes == 0;
+        let mem_raw = read_pdh_double_array(if use_shared {
+            gpu.shared_counter
+        } else {
+            gpu.dedicated_counter
+        });
+        let mem_refs: Vec<(&str, f64)> = mem_raw.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+        let used_bytes = aggregate_gpu_vram_bytes(&mem_refs, &gpu.luid_tag);
+        let total_bytes = if use_shared {
+            gpu.shared_vram_bytes
+        } else {
+            gpu.dedicated_vram_bytes
+        };
+        let used_gb = used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let vram_pct = if total_bytes > 0 {
+            ((used_bytes as f64 / total_bytes as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32
+        } else {
+            0
+        };
+        (
+            gpu_pct,
+            (used_gb * 10.0).round() / 10.0,
+            (total_gb * 10.0).round() / 10.0,
+            vram_pct,
+        )
+    }
+}
+
 #[tauri::command]
 pub fn get_system_metrics(state: State<'_, SystemMetricsState>) -> Result<SystemMetrics, String> {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::FILETIME;
-        use windows::Win32::NetworkManagement::IpHelper::{
-            FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
-        };
         use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
         use windows::Win32::System::SystemInformation::{
             GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -1179,35 +1588,23 @@ pub fn get_system_metrics(state: State<'_, SystemMetricsState>) -> Result<System
         let battery_percent = battery_present.then_some(pwr.BatteryLifePercent);
         let battery_charging = pwr.ACLineStatus == 1;
 
-        let mut total_in = 0u64;
-        let mut total_out = 0u64;
-        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-        if GetIfTable2(&mut table_ptr).0 == 0 && !table_ptr.is_null() {
-            let table = &*table_ptr;
-            let rows = std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
-            for row in rows {
-                // Skip loopback (IfType == 24)
-                if row.Type == 24 {
-                    continue;
-                }
-                total_in = total_in.saturating_add(row.InOctets);
-                total_out = total_out.saturating_add(row.OutOctets);
-            }
-            FreeMibTable(table_ptr as _);
+        if !sampler.gpu_init_attempted {
+            sampler.gpu_init_attempted = true;
+            sampler.gpu = init_gpu_sampler();
         }
-
-        let now = Instant::now();
-        let (net_down_kbps, net_up_kbps) = if let Some(prev_at) = sampler.prev_at {
-            let dt = now.duration_since(prev_at).as_secs_f64().max(0.1);
-            let din = total_in.saturating_sub(sampler.prev_in_octets) as f64;
-            let dout = total_out.saturating_sub(sampler.prev_out_octets) as f64;
-            (din / 1024.0 / dt, dout / 1024.0 / dt)
+        let (
+            gpu_available,
+            gpu_name,
+            gpu_percent,
+            gpu_vram_used_gb,
+            gpu_vram_total_gb,
+            gpu_vram_percent,
+        ) = if let Some(gpu) = sampler.gpu.as_ref() {
+            let (pct, v_used, v_tot, v_pct) = sample_gpu(gpu);
+            (true, gpu.name.clone(), pct, v_used, v_tot, v_pct)
         } else {
-            (0.0, 0.0)
+            (false, String::new(), 0.0, 0.0, 0.0, 0)
         };
-        sampler.prev_in_octets = total_in;
-        sampler.prev_out_octets = total_out;
-        sampler.prev_at = Some(now);
 
         let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
         let uptime_minutes = GetTickCount64() / 60_000;
@@ -1220,8 +1617,12 @@ pub fn get_system_metrics(state: State<'_, SystemMetricsState>) -> Result<System
             battery_present,
             battery_percent,
             battery_charging,
-            net_down_kbps: (net_down_kbps * 10.0).round() / 10.0,
-            net_up_kbps: (net_up_kbps * 10.0).round() / 10.0,
+            gpu_available,
+            gpu_name,
+            gpu_percent,
+            gpu_vram_used_gb,
+            gpu_vram_total_gb,
+            gpu_vram_percent,
             computer_name,
             uptime_minutes,
         })
@@ -1458,5 +1859,37 @@ mod tests {
             RadioToggleKind::Bluetooth
         );
         assert!(parse_radio_kind("nfc").is_err());
+    }
+
+    #[test]
+    fn aggregates_gpu_engine_utilization_and_vram_per_luid() {
+        let tag = format_luid_tag(0, 0x0001_0a2b);
+        assert_eq!(tag, "luid_0x00000000_0x00010a2b");
+        let engine_samples = [
+            (
+                "pid_100_luid_0x00000000_0x00010A2B_phys_0_eng_0_engtype_3D",
+                18.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00010A2B_phys_0_eng_0_engtype_3D",
+                24.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00010A2B_phys_0_eng_1_engtype_Copy",
+                12.0,
+            ),
+            (
+                "pid_300_luid_0x00000000_0x00099999_phys_0_eng_0_engtype_3D",
+                95.0,
+            ),
+        ];
+        let pct = aggregate_gpu_engine_utilization(&engine_samples, &tag);
+        assert!((pct - 42.5).abs() < 1e-4);
+
+        let vram_samples = [
+            ("luid_0x00000000_0x00010A2B_phys_0", 2_147_483_648.0),
+            ("luid_0x00000000_0x00099999_phys_0", 4_294_967_296.0),
+        ];
+        assert_eq!(aggregate_gpu_vram_bytes(&vram_samples, &tag), 2_147_483_648);
     }
 }

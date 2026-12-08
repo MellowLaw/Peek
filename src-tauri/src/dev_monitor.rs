@@ -5,11 +5,14 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::activity::{ActivityManager, Priority};
 
@@ -17,6 +20,12 @@ const TAIL_BYTES: u64 = 1024 * 1024;
 const MAX_FILES_PER_PROVIDER: usize = 64;
 const FIVE_HOURS_MS: u64 = 5 * 3_600 * 1000;
 const SEVEN_DAYS_MS: u64 = 7 * 86_400 * 1000;
+const LIVE_API_MAX_BYTES: usize = 256 * 1024;
+const CODEX_LIVE_TTL: Duration = Duration::from_secs(60);
+const CLAUDE_LIVE_TTL: Duration = Duration::from_secs(150);
+const AGY_LIVE_TTL: Duration = Duration::from_secs(90);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +70,8 @@ pub struct ProviderUsage {
     pub total_cost_usd: Option<f64>,
     pub plan_type: String,
     pub quota_note: String,
+    pub quota_source: String,
+    pub last_synced_secs: Option<u64>,
     pub rate_limits: Vec<RateLimitWindow>,
     pub last_active_ms: u64,
 }
@@ -72,13 +83,55 @@ pub struct DevMonitorSnapshot {
     pub claude_statusline_connected: bool,
 }
 
+#[derive(Clone, Default)]
+struct LiveQuotaResult {
+    windows: Vec<RateLimitWindow>,
+    plan_type: String,
+    source_label: String,
+    note: String,
+    synced_secs: u64,
+}
+
+#[derive(Default)]
+struct ProviderLiveCache {
+    fetched_at: Option<Instant>,
+    backoff_until: Option<Instant>,
+    result: Option<LiveQuotaResult>,
+    error_note: Option<String>,
+}
+
+#[derive(Default)]
+struct LiveQuotaStore {
+    codex: ProviderLiveCache,
+    claude: ProviderLiveCache,
+    gemini: ProviderLiveCache,
+}
+
 pub struct DevMonitorState {
     enabled: watch::Sender<bool>,
+    live_quota_enabled: Arc<AtomicBool>,
+    live_cache: Arc<Mutex<LiveQuotaStore>>,
+    wake: Arc<Notify>,
     last_statuses: Mutex<HashMap<String, AgentStatus>>,
 }
 
-pub fn start(app: AppHandle) -> DevMonitorState {
+impl DevMonitorState {
+    pub fn set_live_quota_enabled(&self, enabled: bool) {
+        self.live_quota_enabled.store(enabled, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+}
+
+pub fn start(app: AppHandle, initial_live_quota: bool) -> DevMonitorState {
     let (enabled, mut rx) = watch::channel(false);
+    let live_quota_enabled = Arc::new(AtomicBool::new(initial_live_quota));
+    let live_cache = Arc::new(Mutex::new(LiveQuotaStore::default()));
+    let wake = Arc::new(Notify::new());
+
+    let bg_live_flag = live_quota_enabled.clone();
+    let bg_live_cache = live_cache.clone();
+    let bg_wake = wake.clone();
+
     tauri::async_runtime::spawn(async move {
         let mut seeded = false;
         let config_dir = app.path().app_config_dir().ok();
@@ -87,13 +140,20 @@ pub fn start(app: AppHandle) -> DevMonitorState {
                 if !*rx.borrow() {
                     break;
                 }
+                let live_on = bg_live_flag.load(Ordering::Relaxed);
+                if live_on {
+                    refresh_live_quotas_if_due(&bg_live_cache, config_dir.as_deref(), false).await;
+                }
+                let live_snapshot = snapshot_live_cache(&bg_live_cache, live_on);
                 let cfg = config_dir.clone();
-                let snap = tokio::task::spawn_blocking(move || read_all_usage(cfg.as_deref()))
-                    .await
-                    .unwrap_or_else(|_| DevMonitorSnapshot {
-                        providers: Vec::new(),
-                        claude_statusline_connected: false,
-                    });
+                let snap = tokio::task::spawn_blocking(move || {
+                    read_all_usage(cfg.as_deref(), &live_snapshot)
+                })
+                .await
+                .unwrap_or_else(|_| DevMonitorSnapshot {
+                    providers: Vec::new(),
+                    claude_statusline_connected: false,
+                });
 
                 {
                     let state = app.state::<DevMonitorState>();
@@ -144,6 +204,7 @@ pub fn start(app: AppHandle) -> DevMonitorState {
 
                 tokio::select! {
                     _ = rx.changed() => {}
+                    _ = bg_wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(4)) => {}
                 }
             }
@@ -151,7 +212,491 @@ pub fn start(app: AppHandle) -> DevMonitorState {
     });
     DevMonitorState {
         enabled,
+        live_quota_enabled,
+        live_cache,
+        wake,
         last_statuses: Mutex::new(HashMap::new()),
+    }
+}
+
+#[derive(Default)]
+struct LiveQuotaSnapshot {
+    codex: Option<LiveQuotaResult>,
+    codex_error: Option<String>,
+    claude: Option<LiveQuotaResult>,
+    claude_error: Option<String>,
+    gemini: Option<LiveQuotaResult>,
+    gemini_error: Option<String>,
+}
+
+fn snapshot_live_cache(cache: &Mutex<LiveQuotaStore>, enabled: bool) -> LiveQuotaSnapshot {
+    if !enabled {
+        return LiveQuotaSnapshot::default();
+    }
+    let g = cache.lock().unwrap();
+    LiveQuotaSnapshot {
+        codex: g.codex.result.clone(),
+        codex_error: g.codex.error_note.clone(),
+        claude: g.claude.result.clone(),
+        claude_error: g.claude.error_note.clone(),
+        gemini: g.gemini.result.clone(),
+        gemini_error: g.gemini.error_note.clone(),
+    }
+}
+
+fn should_fetch_slot(slot: &ProviderLiveCache, ttl: Duration, force: bool) -> bool {
+    let now = Instant::now();
+    if let Some(until) = slot.backoff_until {
+        if until > now {
+            return false;
+        }
+    }
+    if force {
+        return true;
+    }
+    match slot.fetched_at {
+        None => true,
+        Some(t) => t.elapsed() >= ttl,
+    }
+}
+
+fn read_codex_auth_token(home: &Path) -> Option<(String, Option<String>)> {
+    let raw = fs::read_to_string(home.join(".codex").join("auth.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let token = v
+        .pointer("/tokens/access_token")
+        .or_else(|| v.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let account_id = v
+        .pointer("/tokens/account_id")
+        .or_else(|| v.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((token, account_id))
+}
+
+fn read_claude_oauth_token(home: &Path) -> Option<String> {
+    let raw = fs::read_to_string(home.join(".claude").join(".credentials.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.pointer("/claudeAiOauth/accessToken")
+        .or_else(|| v.pointer("/oauthAccount/accessToken"))
+        .or_else(|| v.get("accessToken"))
+        .or_else(|| v.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn parse_codex_wham_usage(
+    body: &[u8],
+    now_secs: u64,
+) -> Option<(Vec<RateLimitWindow>, String)> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let plan = v
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rl = v.get("rate_limit")?;
+    let mut windows = Vec::new();
+    for (field, fallback) in [
+        ("primary_window", "5-hour limit"),
+        ("secondary_window", "Weekly limit"),
+    ] {
+        let Some(w) = rl.get(field).filter(|x| !x.is_null()) else {
+            continue;
+        };
+        let Some(pct) = w.get("used_percent").and_then(Value::as_f64) else {
+            continue;
+        };
+        let win_secs = w.get("limit_window_seconds").and_then(Value::as_u64);
+        let win_mins = win_secs.map(|s| (s / 60).max(1));
+        let reset_at = w.get("reset_at").and_then(Value::as_u64).or_else(|| {
+            w.get("reset_after_seconds")
+                .and_then(Value::as_u64)
+                .map(|s| now_secs.saturating_add(s))
+        });
+        let used_percent = if reset_at.is_some_and(|ts| ts <= now_secs) {
+            0.0
+        } else {
+            pct.clamp(0.0, 100.0)
+        };
+        windows.push(RateLimitWindow {
+            label: rate_limit_label(fallback, win_mins),
+            used_percent,
+            window_minutes: win_mins,
+            resets_at: reset_at,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some((windows, plan))
+}
+
+pub(crate) fn parse_claude_oauth_usage(body: &[u8], now_secs: u64) -> Option<Vec<RateLimitWindow>> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let parse_reset = |val: Option<&Value>| -> Option<u64> {
+        let val = val?;
+        if let Some(n) = val.as_u64() {
+            return Some(n);
+        }
+        val.as_str().and_then(parse_iso_utc_ms).map(|ms| ms / 1000)
+    };
+    let mut windows = Vec::new();
+    for (field, label, mins) in [
+        ("five_hour", "5-hour limit", 300u64),
+        ("seven_day", "Weekly limit", 10_080u64),
+    ] {
+        let Some(w) = v.get(field).filter(|x| !x.is_null()) else {
+            continue;
+        };
+        let Some(pct) = w
+            .get("utilization")
+            .or_else(|| w.get("used_percentage"))
+            .and_then(Value::as_f64)
+        else {
+            continue;
+        };
+        let resets_at = parse_reset(w.get("resets_at"));
+        let used_percent = if resets_at.is_some_and(|ts| ts <= now_secs) {
+            0.0
+        } else {
+            pct.clamp(0.0, 100.0)
+        };
+        windows.push(RateLimitWindow {
+            label: label.to_string(),
+            used_percent,
+            window_minutes: Some(mins),
+            resets_at,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(windows)
+}
+
+pub(crate) fn parse_agy_usage_json(raw: &str, now_secs: u64) -> Option<Vec<RateLimitWindow>> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+
+    let mut worst_5h_used: Option<(f64, Option<u64>)> = None;
+    let mut worst_7d_used: Option<(f64, Option<u64>)> = None;
+
+    let parse_reset_val = |val: Option<&Value>| -> Option<u64> {
+        let val = val?;
+        if let Some(n) = val.as_u64() {
+            return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+        }
+        val.as_str().and_then(parse_iso_utc_ms).map(|ms| ms / 1000)
+    };
+
+    let mut inspect_pool = |obj: &Value| {
+        let used_pct = if let Some(rem_frac) = obj
+            .get("remainingFraction")
+            .or_else(|| obj.get("remaining_fraction"))
+            .and_then(Value::as_f64)
+        {
+            ((1.0 - rem_frac.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0)
+        } else if let Some(rem_pct) = obj
+            .get("remainingPercent")
+            .or_else(|| obj.get("remaining_percent"))
+            .and_then(Value::as_f64)
+        {
+            (100.0 - rem_pct.clamp(0.0, 100.0)).clamp(0.0, 100.0)
+        } else if let Some(u) = obj
+            .get("usedPercent")
+            .or_else(|| obj.get("used_percent"))
+            .and_then(Value::as_f64)
+        {
+            u.clamp(0.0, 100.0)
+        } else {
+            return;
+        };
+        let reset = parse_reset_val(
+            obj.get("resetTime")
+                .or_else(|| obj.get("reset_time"))
+                .or_else(|| obj.get("resetsAt"))
+                .or_else(|| obj.get("resets_at")),
+        );
+        let effective_used = if reset.is_some_and(|ts| ts <= now_secs) {
+            0.0
+        } else {
+            used_pct
+        };
+        let is_weekly = reset.is_some_and(|ts| ts.saturating_sub(now_secs) > 12 * 3600)
+            || obj
+                .get("window")
+                .and_then(Value::as_str)
+                .is_some_and(|w| w.to_ascii_lowercase().contains("week"));
+        let slot = if is_weekly {
+            &mut worst_7d_used
+        } else {
+            &mut worst_5h_used
+        };
+        if slot.is_none_or(|(prev, _)| effective_used >= prev) {
+            *slot = Some((effective_used, reset));
+        }
+    };
+
+    if let Some(arr) = v
+        .get("models")
+        .or_else(|| v.get("modelConfigs"))
+        .or_else(|| v.get("quotas"))
+        .or_else(|| v.get("pools"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            inspect_pool(item);
+            if let Some(qi) = item.get("quotaInfo") {
+                inspect_pool(qi);
+            }
+        }
+    } else if let Some(arr) = v.as_array() {
+        for item in arr {
+            inspect_pool(item);
+        }
+    } else {
+        inspect_pool(&v);
+    }
+
+    let mut windows = Vec::new();
+    if let Some((used, reset)) = worst_5h_used {
+        windows.push(RateLimitWindow {
+            label: "5-hour limit".into(),
+            used_percent: used,
+            window_minutes: Some(300),
+            resets_at: reset,
+        });
+    }
+    if let Some((used, reset)) = worst_7d_used {
+        windows.push(RateLimitWindow {
+            label: "Weekly limit".into(),
+            used_percent: used,
+            window_minutes: Some(10_080),
+            resets_at: reset,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(windows)
+}
+
+fn find_agy_executable() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["agy.exe", "agy.cmd", "agy"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let home = std::env::var("USERPROFILE").ok().map(PathBuf::from);
+    let local_app = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+    let app_data = std::env::var("APPDATA").ok().map(PathBuf::from);
+    let mut extras = Vec::new();
+    if let Some(la) = local_app {
+        extras.push(la.join("Programs").join("Antigravity").join("agy.exe"));
+        extras.push(
+            la.join("Programs")
+                .join("Antigravity")
+                .join("bin")
+                .join("agy.exe"),
+        );
+    }
+    if let Some(ad) = app_data {
+        extras.push(ad.join("npm").join("agy.cmd"));
+    }
+    if let Some(h) = home {
+        extras.push(h.join(".gemini").join("bin").join("agy.exe"));
+    }
+    extras.into_iter().find(|p| p.is_file())
+}
+
+async fn refresh_live_quotas_if_due(
+    cache: &Arc<Mutex<LiveQuotaStore>>,
+    config_dir: Option<&Path>,
+    force: bool,
+) {
+    let home = std::env::var("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let now_secs = now_epoch_ms() / 1000;
+
+    let (need_codex, need_claude, need_agy) = {
+        let g = cache.lock().unwrap();
+        (
+            should_fetch_slot(&g.codex, CODEX_LIVE_TTL, force),
+            should_fetch_slot(&g.claude, CLAUDE_LIVE_TTL, force),
+            should_fetch_slot(&g.gemini, AGY_LIVE_TTL, force),
+        )
+    };
+
+    // 1. Codex live quota via ChatGPT wham/usage
+    if need_codex {
+        if let Some((token, account_id)) = read_codex_auth_token(&home) {
+            let auth_hdr = format!("Bearer {token}");
+            let mut hdrs: Vec<(&str, &str)> = vec![
+                ("Authorization", auth_hdr.as_str()),
+                ("Accept", "application/json"),
+            ];
+            let acc_val = account_id.unwrap_or_default();
+            if !acc_val.is_empty() {
+                hdrs.push(("ChatGPT-Account-Id", acc_val.as_str()));
+            }
+            let resp = crate::lyrical::http_get_bytes_capped(
+                "https://chatgpt.com/backend-api/wham/usage",
+                &hdrs,
+                LIVE_API_MAX_BYTES,
+                Some(Duration::from_secs(8)),
+            )
+            .await;
+            let mut g = cache.lock().unwrap();
+            g.codex.fetched_at = Some(Instant::now());
+            match resp {
+                Ok((200, _, body)) => {
+                    if let Some((windows, plan)) = parse_codex_wham_usage(&body, now_secs) {
+                        g.codex.result = Some(LiveQuotaResult {
+                            windows,
+                            plan_type: plan,
+                            source_label: "Live API".into(),
+                            note: "Live plan limits from Codex".into(),
+                            synced_secs: now_secs,
+                        });
+                        g.codex.error_note = None;
+                        g.codex.backoff_until = None;
+                    }
+                }
+                Ok((401 | 403, _, _)) => {
+                    g.codex.backoff_until = Some(Instant::now() + Duration::from_secs(600));
+                    g.codex.error_note = Some("Sign in to Codex CLI to refresh live quota".into());
+                }
+                Ok((429 | 503, retry, _)) => {
+                    let secs = retry.unwrap_or(120).max(60);
+                    g.codex.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+                    g.codex.error_note = Some("Codex quota rate-limited; cooling down".into());
+                }
+                _ => {
+                    g.codex.backoff_until = Some(Instant::now() + Duration::from_secs(90));
+                }
+            }
+        } else {
+            let mut g = cache.lock().unwrap();
+            g.codex.fetched_at = Some(Instant::now());
+        }
+    }
+
+    // 2. Claude live quota: prefer fresh official statusLine cache, else opt-in OAuth usage API
+    if need_claude {
+        let has_fresh_statusline = config_dir
+            .and_then(|d| fs::metadata(d.join("claude_quota.json")).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(600));
+        if has_fresh_statusline {
+            let mut g = cache.lock().unwrap();
+            g.claude.fetched_at = Some(Instant::now());
+        } else if let Some(token) = read_claude_oauth_token(&home) {
+            let auth_hdr = format!("Bearer {token}");
+            let hdrs = [
+                ("Authorization", auth_hdr.as_str()),
+                ("anthropic-beta", "oauth-2025-04-20"),
+                ("User-Agent", "claude-code/2.1.0"),
+                ("Accept", "application/json"),
+            ];
+            let resp = crate::lyrical::http_get_bytes_capped(
+                "https://api.anthropic.com/api/oauth/usage",
+                &hdrs,
+                LIVE_API_MAX_BYTES,
+                Some(Duration::from_secs(8)),
+            )
+            .await;
+            let mut g = cache.lock().unwrap();
+            g.claude.fetched_at = Some(Instant::now());
+            match resp {
+                Ok((200, _, body)) => {
+                    if let Some(windows) = parse_claude_oauth_usage(&body, now_secs) {
+                        g.claude.result = Some(LiveQuotaResult {
+                            windows,
+                            plan_type: "Claude live".into(),
+                            source_label: "Live API".into(),
+                            note: "Live plan limits via Claude OAuth".into(),
+                            synced_secs: now_secs,
+                        });
+                        g.claude.error_note = None;
+                        g.claude.backoff_until = None;
+                    }
+                }
+                Ok((401 | 403, _, _)) => {
+                    g.claude.backoff_until = Some(Instant::now() + Duration::from_secs(600));
+                    g.claude.error_note = Some("Re-authenticate Claude Code for live quota".into());
+                }
+                Ok((429 | 503, retry, _)) => {
+                    let secs = retry.unwrap_or(180).max(180);
+                    g.claude.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+                    g.claude.error_note = Some("Claude quota rate-limited; cooling down".into());
+                }
+                _ => {
+                    g.claude.backoff_until = Some(Instant::now() + Duration::from_secs(120));
+                }
+            }
+        } else {
+            let mut g = cache.lock().unwrap();
+            g.claude.fetched_at = Some(Instant::now());
+        }
+    }
+
+    // 3. Antigravity / Gemini via official `agy usage --json` CLI when installed
+    if need_agy {
+        if let Some(exe) = find_agy_executable() {
+            let out = tokio::time::timeout(
+                Duration::from_secs(8),
+                tokio::task::spawn_blocking(move || {
+                    let mut cmd = std::process::Command::new(&exe);
+                    cmd.args(["usage", "--json"]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    cmd.output()
+                }),
+            )
+            .await;
+            let mut g = cache.lock().unwrap();
+            g.gemini.fetched_at = Some(Instant::now());
+            if let Ok(Ok(Ok(output))) = out {
+                if output.status.success() && output.stdout.len() <= LIVE_API_MAX_BYTES {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    if let Some(windows) = parse_agy_usage_json(&text, now_secs) {
+                        g.gemini.result = Some(LiveQuotaResult {
+                            windows,
+                            plan_type: "Antigravity".into(),
+                            source_label: "agy CLI".into(),
+                            note: "Live model-pool limits via agy CLI".into(),
+                            synced_secs: now_secs,
+                        });
+                        g.gemini.error_note = None;
+                        g.gemini.backoff_until = None;
+                    }
+                }
+            }
+        } else {
+            let mut g = cache.lock().unwrap();
+            g.gemini.fetched_at = Some(Instant::now());
+            g.gemini.backoff_until = Some(Instant::now() + Duration::from_secs(300));
+        }
     }
 }
 
@@ -798,7 +1343,7 @@ fn is_claude_statusline_connected(home: &Path) -> bool {
         .is_some_and(|cmd| cmd.contains("peek-claude-statusline.ps1"))
 }
 
-fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
+fn read_all_usage(config_dir: Option<&Path>, live: &LiveQuotaSnapshot) -> DevMonitorSnapshot {
     let home = std::env::var("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -882,23 +1427,39 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
     let claude_cache = config_dir
         .and_then(|dir| fs::read_to_string(dir.join("claude_quota.json")).ok())
         .and_then(|raw| parse_claude_quota_cache(&raw, now_secs));
-    let (claude_live_limits, claude_plan_type, claude_quota_note) = match claude_cache {
-        Some((windows, cache_model)) => {
-            if claude_model.is_empty() && !cache_model.is_empty() {
-                claude_model = cache_model;
+    let (claude_live_limits, claude_plan_type, claude_quota_note, claude_source, claude_synced) =
+        match claude_cache {
+            Some((windows, cache_model)) => {
+                if claude_model.is_empty() && !cache_model.is_empty() {
+                    claude_model = cache_model;
+                }
+                (
+                    windows,
+                    "Claude live".into(),
+                    "Live limits from Claude Code statusLine".into(),
+                    "StatusLine".into(),
+                    Some(now_secs),
+                )
             }
-            (
-                windows,
-                "Claude live".into(),
-                "Live limits from Claude Code statusLine".into(),
-            )
-        }
-        None => (
-            Vec::new(),
-            String::new(),
-            "Local 5h / weekly budget vs Claude Code session logs".into(),
-        ),
-    };
+            None => match &live.claude {
+                Some(lq) => (
+                    lq.windows.clone(),
+                    lq.plan_type.clone(),
+                    lq.note.clone(),
+                    lq.source_label.clone(),
+                    Some(lq.synced_secs),
+                ),
+                None => (
+                    Vec::new(),
+                    String::new(),
+                    live.claude_error.clone().unwrap_or_else(|| {
+                        "Local 5h / weekly budget vs Claude Code session logs".into()
+                    }),
+                    "Estimated".into(),
+                    None,
+                ),
+            },
+        };
     let claude_usage = ProviderUsage {
         id: "claude".into(),
         name: "Claude".into(),
@@ -927,6 +1488,8 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
         total_cost_usd: claude_has_tot_cost.then(|| (claude_tot_cost * 1000.0).round() / 1000.0),
         plan_type: claude_plan_type,
         quota_note: claude_quota_note,
+        quota_source: claude_source,
+        last_synced_secs: claude_synced,
         rate_limits: claude_live_limits,
         last_active_ms: claude_last_ms,
     };
@@ -985,10 +1548,28 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
     }
 
     let (g_5h, g_7d, g_5h_reset, g_7d_reset) = accumulate_window_tokens(gem_events, now_ms);
+    let (gem_limits, gem_plan, gem_note, gem_source, gem_synced) = match &live.gemini {
+        Some(lq) => (
+            lq.windows.clone(),
+            lq.plan_type.clone(),
+            lq.note.clone(),
+            lq.source_label.clone(),
+            Some(lq.synced_secs),
+        ),
+        None => (
+            Vec::new(),
+            String::new(),
+            live.gemini_error
+                .clone()
+                .unwrap_or_else(|| "Local 5h / weekly budget vs Antigravity transcripts".into()),
+            "Estimated".into(),
+            None,
+        ),
+    };
     let gemini_usage = ProviderUsage {
         id: "gemini".into(),
         name: "Gemini / Antigravity".into(),
-        available: gemini_available,
+        available: gemini_available || !gem_limits.is_empty() || find_agy_executable().is_some(),
         status: gem_status,
         active_model: if gem_model.is_empty() {
             "Antigravity".into()
@@ -1010,9 +1591,11 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
         total_cached_tokens: gem_tot_cached,
         total_tokens: gem_tot_in + gem_tot_out + gem_tot_cached,
         total_cost_usd: None,
-        plan_type: String::new(),
-        quota_note: "Local 5h / weekly budget vs Antigravity transcripts".into(),
-        rate_limits: Vec::new(),
+        plan_type: gem_plan,
+        quota_note: gem_note,
+        quota_source: gem_source,
+        last_synced_secs: gem_synced,
+        rate_limits: gem_limits,
         last_active_ms: gem_last_ms,
     };
 
@@ -1071,18 +1654,44 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
     }
 
     let (x_5h, x_7d, x_5h_reset, x_7d_reset) = accumulate_window_tokens(cx_events, now_ms);
-    let codex_note = if cx_limits.is_empty() {
-        "Local 5h / weekly budget vs Codex session logs".into()
-    } else if cx_plan.is_empty() {
-        "Plan rate limits reported in Codex logs".into()
-    } else {
-        format!("Plan: {cx_plan}")
+    let (codex_limits, codex_plan, codex_note, codex_source, codex_synced) = match &live.codex {
+        Some(lq) => (
+            lq.windows.clone(),
+            if lq.plan_type.is_empty() {
+                cx_plan
+            } else {
+                lq.plan_type.clone()
+            },
+            lq.note.clone(),
+            lq.source_label.clone(),
+            Some(lq.synced_secs),
+        ),
+        None if !cx_limits.is_empty() => (
+            cx_limits,
+            cx_plan.clone(),
+            if cx_plan.is_empty() {
+                "Plan rate limits reported in Codex logs".into()
+            } else {
+                format!("Plan: {cx_plan}")
+            },
+            "Session log".into(),
+            None,
+        ),
+        None => (
+            Vec::new(),
+            cx_plan,
+            live.codex_error
+                .clone()
+                .unwrap_or_else(|| "Local 5h / weekly budget vs Codex session logs".into()),
+            "Estimated".into(),
+            None,
+        ),
     };
 
     let codex_usage = ProviderUsage {
         id: "codex".into(),
         name: "Codex".into(),
-        available: codex_available,
+        available: codex_available || !codex_limits.is_empty(),
         status: cx_status,
         active_model: if cx_model.is_empty() {
             "Codex".into()
@@ -1104,9 +1713,11 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
         total_cached_tokens: cx_tot_cached,
         total_tokens: cx_tot_total,
         total_cost_usd: None,
-        plan_type: cx_plan,
+        plan_type: codex_plan,
         quota_note: codex_note,
-        rate_limits: cx_limits,
+        quota_source: codex_source,
+        last_synced_secs: codex_synced,
+        rate_limits: codex_limits,
         last_active_ms: cx_last_ms,
     };
 
@@ -1118,9 +1729,33 @@ fn read_all_usage(config_dir: Option<&Path>) -> DevMonitorSnapshot {
 }
 
 #[tauri::command]
-pub async fn get_dev_monitor(app: AppHandle) -> Result<DevMonitorSnapshot, String> {
+pub async fn get_dev_monitor(
+    app: AppHandle,
+    state: State<'_, DevMonitorState>,
+) -> Result<DevMonitorSnapshot, String> {
     let config_dir = app.path().app_config_dir().ok();
-    tokio::task::spawn_blocking(move || read_all_usage(config_dir.as_deref()))
+    let live_on = state.live_quota_enabled.load(Ordering::Relaxed);
+    if live_on {
+        refresh_live_quotas_if_due(&state.live_cache, config_dir.as_deref(), false).await;
+    }
+    let live_snap = snapshot_live_cache(&state.live_cache, live_on);
+    tokio::task::spawn_blocking(move || read_all_usage(config_dir.as_deref(), &live_snap))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_dev_monitor(
+    app: AppHandle,
+    state: State<'_, DevMonitorState>,
+) -> Result<DevMonitorSnapshot, String> {
+    let config_dir = app.path().app_config_dir().ok();
+    let live_on = state.live_quota_enabled.load(Ordering::Relaxed);
+    if live_on {
+        refresh_live_quotas_if_due(&state.live_cache, config_dir.as_deref(), true).await;
+    }
+    let live_snap = snapshot_live_cache(&state.live_cache, live_on);
+    tokio::task::spawn_blocking(move || read_all_usage(config_dir.as_deref(), &live_snap))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1240,7 +1875,10 @@ if ($data -and $data.rate_limits -and $data.rate_limits.five_hour -and ($null -n
             }),
         );
         crate::preferences::write_json_atomic(&claude_dir, "settings.json", &settings)?;
-        Ok(read_all_usage(Some(&config_dir)))
+        Ok(read_all_usage(
+            Some(&config_dir),
+            &LiveQuotaSnapshot::default(),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1283,7 +1921,10 @@ pub async fn remove_claude_statusline(app: AppHandle) -> Result<DevMonitorSnapsh
                 crate::preferences::write_json_atomic(&claude_dir, "settings.json", &settings)?;
             }
         }
-        Ok(read_all_usage(Some(&config_dir)))
+        Ok(read_all_usage(
+            Some(&config_dir),
+            &LiveQuotaSnapshot::default(),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1396,5 +2037,26 @@ mod tests {
 
         assert!(parse_claude_quota_cache("not json", 1_950_000_000).is_none());
         assert!(parse_claude_quota_cache("{}", 1_950_000_000).is_none());
+    }
+
+    #[test]
+    fn parses_codex_wham_and_claude_oauth_and_agy_json() {
+        let wham = br#"{"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":22,"limit_window_seconds":18000,"reset_at":2000000000},"secondary_window":{"used_percent":45,"limit_window_seconds":604800,"reset_at":1900000000}}}"#;
+        let (cw, plan) = parse_codex_wham_usage(wham, 1_950_000_000).unwrap();
+        assert_eq!(plan, "plus");
+        assert_eq!(cw.len(), 2);
+        assert!((cw[0].used_percent - 22.0).abs() < 1e-6);
+        assert!((cw[1].used_percent - 0.0).abs() < 1e-6);
+
+        let claude = br#"{"five_hour":{"utilization":33.5,"resets_at":"2026-12-09T00:00:00Z"},"seven_day":{"utilization":12.0,"resets_at":"2026-12-15T00:00:00Z"}}"#;
+        let clw = parse_claude_oauth_usage(claude, 1_796_000_000).unwrap();
+        assert_eq!(clw.len(), 2);
+        assert!((clw[0].used_percent - 33.5).abs() < 1e-6);
+        assert!((clw[1].used_percent - 12.0).abs() < 1e-6);
+
+        let agy = r#"{"models":[{"name":"gemini-pro","remainingFraction":0.7,"resetTime":"2026-12-08T15:00:00Z"},{"name":"gemini-flash","remainingFraction":0.9,"resetTime":"2026-12-08T15:00:00Z"}]}"#;
+        let agw = parse_agy_usage_json(agy, 1_796_000_000).unwrap();
+        assert_eq!(agw.len(), 1);
+        assert!((agw[0].used_percent - 30.0).abs() < 1e-4);
     }
 }

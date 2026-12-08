@@ -1143,14 +1143,6 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     }
 }
 
-/// Launch a file or application shortcut path via ShellExecuteW.
-pub fn shell_launch_path(path: &Path) -> Result<(), String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| "Path contains invalid characters".to_string())?;
-    shell_open(text)
-}
-
 /// Restore and focus an existing top-level window matching exact title.
 pub fn focus_window_by_title(title: &str) -> bool {
     use windows::core::{HSTRING, PCWSTR};

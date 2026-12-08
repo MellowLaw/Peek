@@ -11,7 +11,6 @@ import {
   Files,
   LogOut,
   Music2,
-  Rocket,
   ScanLine,
   Settings2,
   SlidersHorizontal,
@@ -21,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { PinnedAiStrip } from "./components/AiNotchIcons";
+import { IdlePinStrip, type IdleAudioMini, type IdleMetricsMini } from "./components/IdlePinStrip";
 import {
   SolidPauseIcon,
   SolidPlayIcon,
@@ -70,7 +70,6 @@ const PANEL_META: Record<PanelId, { label: string; icon: typeof Music2 }> = {
   clipboard: { label: "Clipboard", icon: Clipboard },
   timer: { label: "Timer", icon: Timer },
   notes: { label: "Notes", icon: StickyNote },
-  launcher: { label: "Launcher", icon: Rocket },
   notifications: { label: "Alerts", icon: Bell },
   settings: { label: "Settings", icon: Settings2 },
 };
@@ -115,11 +114,15 @@ function logicalDimensions(
   activePanel?: PanelId,
   idleLyricsWidth?: number,
   pinnedAiCount?: number,
+  idlePinsWidth?: number,
 ) {
   switch (mode) {
     case "hidden":
       return { width: 120, height: 0, radius: 14 };
     case "idle":
+      if (idlePinsWidth && idlePinsWidth > 108) {
+        return { width: idlePinsWidth, height: 32, radius: 17 };
+      }
       return pinnedAiCount && pinnedAiCount > 0
         ? { width: 118 + pinnedAiCount * 46, height: 32, radius: 17 }
         : { width: 108, height: 30, radius: 16 };
@@ -285,6 +288,10 @@ export function App() {
   const [hiddenSettled, setHiddenSettled] = useState(false);
   const [expandedHeight, setExpandedHeight] = useState(260);
   const [lyricsWidth, setLyricsWidth] = useState(220);
+  const [idlePinsWidth, setIdlePinsWidth] = useState(108);
+  const [idleMetrics, setIdleMetrics] = useState<IdleMetricsMini | null>(null);
+  const [idleAudio, setIdleAudio] = useState<IdleAudioMini | null>(null);
+  const [shelfCount, setShelfCount] = useState(0);
   const [growingTransition, setGrowingTransition] = useState(true);
   const [error, setError] = useState("");
   const [panel, setPanel] = useState<PanelId>("music");
@@ -318,6 +325,8 @@ export function App() {
   const expandedHeightRef = useRef(expandedHeight);
   expandedHeightRef.current = expandedHeight;
   const lyricsWidthRef = useRef(lyricsWidth);
+  const idlePinsWidthRef = useRef(idlePinsWidth);
+  const idlePillRef = useRef<HTMLDivElement>(null);
   const expandedMeasureRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<PanelId>(panel);
   panelRef.current = panel;
@@ -401,6 +410,7 @@ export function App() {
         panelRef.current,
         lyricsWidthRef.current,
         opts?.prevPinnedCountOverride ?? pinnedCount,
+        idlePinsWidthRef.current,
       );
       const nextDims = logicalDimensions(
         next,
@@ -409,6 +419,7 @@ export function App() {
         activePanel,
         opts?.targetWidthOverride ?? lyricsWidthRef.current,
         pinnedCount,
+        opts?.targetWidthOverride ?? idlePinsWidthRef.current,
       );
       const isGrowing = nextDims.width * nextDims.height >= prevDims.width * prevDims.height;
 
@@ -539,6 +550,104 @@ export function App() {
         preferences.aiBudgets,
       ),
     [aiUsage.snapshot, preferences.pinnedAiProviders, preferences.aiBudgets],
+  );
+
+  const pinnedIdleWidgets = preferences.pinnedIdleWidgets ?? [];
+  const hasIdlePins = pinnedIdleWidgets.length > 0 || pinnedAiItems.length > 0;
+  const idleVisible = visible && !suppressNotchForFullscreen && mode === "idle";
+  const needIdleMetrics =
+    idleVisible &&
+    pinnedIdleWidgets.some((w) => w === "cpu" || w === "gpu" || w === "ram" || w === "battery");
+  const needIdleAudio =
+    idleVisible && pinnedIdleWidgets.some((w) => w === "volume" || w === "mic");
+  const needIdleFiles = pinnedIdleWidgets.includes("files");
+
+  useEffect(() => {
+    if (!needIdleMetrics) return;
+    const poll = () => {
+      void invoke<IdleMetricsMini>("get_system_metrics")
+        .then(setIdleMetrics)
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 2500);
+    return () => clearInterval(id);
+  }, [needIdleMetrics]);
+
+  useEffect(() => {
+    if (!needIdleAudio) return;
+    const poll = () => {
+      void invoke<IdleAudioMini>("get_quick_audio_state")
+        .then(setIdleAudio)
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 2500);
+    return () => clearInterval(id);
+  }, [needIdleAudio]);
+
+  useEffect(() => {
+    if (!needIdleFiles) return;
+    void invoke<number>("get_shelf_count")
+      .then(setShelfCount)
+      .catch(() => {});
+    const sub = listen<unknown[]>("shelf-updated", ({ payload }) => {
+      if (Array.isArray(payload)) setShelfCount(payload.length);
+    });
+    return () => {
+      void sub.then((u) => u()).catch(() => {});
+    };
+  }, [needIdleFiles]);
+
+  // Dynamically size the idle pill when idle widgets or AI rings are pinned.
+  useEffect(() => {
+    if (!hasIdlePins) {
+      if (idlePinsWidthRef.current !== 108) {
+        idlePinsWidthRef.current = 108;
+        setIdlePinsWidth(108);
+        if (requestedMode.current === "idle") {
+          void changeMode("idle", { focus: false, targetWidthOverride: 108 });
+        }
+      }
+      return;
+    }
+    const el = idlePillRef.current;
+    if (!el || mode !== "idle") return;
+    const measure = () => {
+      const raw = Math.ceil(el.scrollWidth) + 2;
+      const clamped = Math.max(108, Math.min(460, raw));
+      const aligned = clamped % 2 === 0 ? clamped : clamped + 1;
+      if (Math.abs(aligned - idlePinsWidthRef.current) < 4) return;
+      idlePinsWidthRef.current = aligned;
+      setIdlePinsWidth(aligned);
+      if (requestedMode.current === "idle") {
+        void changeMode("idle", { focus: false, targetWidthOverride: aligned });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [
+    hasIdlePins,
+    mode,
+    pinnedIdleWidgets,
+    pinnedAiItems.length,
+    idleMetrics,
+    idleAudio,
+    activity.unreadCount,
+    preferences.doNotDisturb,
+    shelfCount,
+    changeMode,
+  ]);
+
+  const dateLabel = useMemo(
+    () =>
+      new Date().toLocaleDateString([], {
+        weekday: "short",
+        day: "numeric",
+      }),
+    [clockTime],
   );
 
   const collapsedTargetMode: Mode = suppressNotchForFullscreen
@@ -709,6 +818,9 @@ export function App() {
         void changeMode(next, { focus: next === "expanded" });
       }),
       listen<boolean>("peek-visibility", ({ payload }) => setVisible(payload)),
+      listen("preferences-updated", () => {
+        void load();
+      }),
       listen<boolean>("fullscreen-changed", ({ payload }) => setFullscreenActive(payload)),
       listen("top-edge-hover", () => {
         clearTimeout(leavePreviewTimer.current);
@@ -827,11 +939,6 @@ export function App() {
       void changeMode(collapsedTargetMode);
       return;
     }
-    if (mode === "expanded" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-      event.preventDefault();
-      openPanel("launcher");
-      return;
-    }
     if (
       mode === "expanded" &&
       (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
@@ -867,6 +974,7 @@ export function App() {
     panel,
     lyricsWidth,
     preferences.pinnedAiProviders.length,
+    hasIdlePins ? idlePinsWidth : 108,
   );
   const maxPanelHeight =
     MAX_EXPANDED_HEIGHT[preferences.sizePreset] - (activity.ongoing.length > 0 ? 96 : 64);
@@ -1130,8 +1238,9 @@ export function App() {
                   onOpenMusic={() => openPanel("music")}
                   onOpenAi={() => openPanel("ai")}
                 />
-              ) : pinnedAiItems.length > 0 ? (
+              ) : hasIdlePins ? (
                 <div
+                  ref={idlePillRef}
                   className="pill idle-with-ai"
                   role="button"
                   tabIndex={0}
@@ -1146,6 +1255,16 @@ export function App() {
                 >
                   <span className="notch-clock">{clockTime}</span>
                   <span className="idle-ai-divider" aria-hidden="true" />
+                  <IdlePinStrip
+                    widgets={pinnedIdleWidgets}
+                    dateLabel={dateLabel}
+                    metrics={idleMetrics}
+                    audio={idleAudio}
+                    unreadAlerts={activity.unreadCount}
+                    dnd={preferences.doNotDisturb}
+                    shelfCount={shelfCount}
+                    onOpenPanel={openPanel}
+                  />
                   <PinnedAiStrip items={pinnedAiItems} onOpenAi={() => openPanel("ai")} />
                 </div>
               ) : (
@@ -1285,10 +1404,7 @@ export function App() {
                       ) : (
                         <ToolsPanel
                           section={
-                            panel === "clipboard" ||
-                            panel === "timer" ||
-                            panel === "notes" ||
-                            panel === "launcher"
+                            panel === "clipboard" || panel === "timer" || panel === "notes"
                               ? panel
                               : "clipboard"
                           }

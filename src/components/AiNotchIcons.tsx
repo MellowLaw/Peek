@@ -4,6 +4,7 @@ export type PinnedAiItem = {
   id: AiProviderId;
   name: string;
   percent: number;
+  hasData?: boolean;
   tooltip: string;
 };
 
@@ -83,10 +84,12 @@ export function UsageRing({
   percent,
   size = 16,
   strokeWidth = 2.2,
+  empty = false,
 }: {
   percent: number;
   size?: number;
   strokeWidth?: number;
+  empty?: boolean;
 }) {
   const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0));
   const r = 7.2;
@@ -111,19 +114,21 @@ export function UsageRing({
         strokeWidth={strokeWidth}
         fill="none"
       />
-      <circle
-        cx="10"
-        cy="10"
-        r={r}
-        stroke={stroke}
-        strokeWidth={strokeWidth}
-        strokeLinecap="round"
-        strokeDasharray={circ}
-        strokeDashoffset={offset}
-        transform="rotate(-90 10 10)"
-        fill="none"
-        className="usage-ring-arc"
-      />
+      {!empty && (
+        <circle
+          cx="10"
+          cy="10"
+          r={r}
+          stroke={stroke}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeDasharray={circ}
+          strokeDashoffset={offset}
+          transform="rotate(-90 10 10)"
+          fill="none"
+          className="usage-ring-arc"
+        />
+      )}
     </svg>
   );
 }
@@ -149,7 +154,12 @@ export function PinnedAiChip({
       }}
     >
       <AiProviderLogo id={item.id} size={compact ? 12 : 13} />
-      <UsageRing percent={item.percent} size={compact ? 15 : 16} strokeWidth={2.2} />
+      <UsageRing
+        percent={item.percent}
+        size={compact ? 15 : 16}
+        strokeWidth={2.2}
+        empty={item.hasData === false}
+      />
     </button>
   );
 }

@@ -57,8 +57,12 @@ type SystemMetrics = {
   batteryPresent: boolean;
   batteryPercent: number | null;
   batteryCharging: boolean;
-  netDownKbps: number;
-  netUpKbps: number;
+  gpuAvailable: boolean;
+  gpuName: string;
+  gpuPercent: number;
+  gpuVramUsedGb: number;
+  gpuVramTotalGb: number;
+  gpuVramPercent: number;
   computerName: string;
   uptimeMinutes: number;
 };
@@ -126,7 +130,7 @@ export function ControlsPanel() {
   });
   const [radioBusy, setRadioBusy] = useState<"wifi" | "bluetooth" | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([0, 0, 0, 0]);
-  const [netHistory, setNetHistory] = useState<number[]>([0, 0, 0, 0]);
+  const [gpuHistory, setGpuHistory] = useState<number[]>([0, 0, 0, 0]);
   const [error, setError] = useState("");
 
   const draggingMasterRef = useRef(false);
@@ -219,8 +223,7 @@ export function ControlsPanel() {
       .then((m) => {
         setMetrics(m);
         setCpuHistory((prev) => [...prev.slice(-(SPARK_POINTS - 1)), m.cpuPercent]);
-        const netTotal = m.netDownKbps + m.netUpKbps;
-        setNetHistory((prev) => [...prev.slice(-(SPARK_POINTS - 1)), netTotal]);
+        setGpuHistory((prev) => [...prev.slice(-(SPARK_POINTS - 1)), m.gpuPercent]);
       })
       .catch(() => {});
   }, []);
@@ -429,7 +432,6 @@ export function ControlsPanel() {
   }
 
   const defaultDeviceId = audio?.outputDevices.find((d) => d.isDefault)?.id ?? "";
-  const netPeak = Math.max(20, ...netHistory);
 
   return (
     <section aria-label="System controls" className="controls-bento">
@@ -719,14 +721,20 @@ export function ControlsPanel() {
                 />
               </div>
             </div>
-            <div className="bento-metric-top">
+            <div className="bento-metric-top" title={metrics.gpuName || "GPU"}>
               <div className="bento-net-readout">
-                <span className="bento-metric-k">NET</span>
+                <span className="bento-metric-k">GPU</span>
                 <span>
-                  ↓{metrics.netDownKbps.toFixed(0)} ↑{metrics.netUpKbps.toFixed(0)} KB/s
+                  {metrics.gpuAvailable
+                    ? `${metrics.gpuPercent.toFixed(0)}%${
+                        metrics.gpuVramTotalGb > 0
+                          ? ` · ${metrics.gpuVramUsedGb}/${metrics.gpuVramTotalGb}G`
+                          : ""
+                      }`
+                    : "N/A"}
                 </span>
               </div>
-              <Sparkline values={netHistory} max={netPeak} label="Network throughput trend" />
+              <Sparkline values={gpuHistory} max={100} label="GPU usage trend" />
             </div>
           </div>
         </div>

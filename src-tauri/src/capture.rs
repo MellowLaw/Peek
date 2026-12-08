@@ -1686,8 +1686,36 @@ pub fn get_recording_status(state: tauri::State<'_, CaptureState>) -> RecordingS
 }
 
 pub fn begin_region_from_shortcut(app: AppHandle) {
+    begin_overlay_from_shortcut(app, "region");
+}
+
+pub fn begin_overlay_from_shortcut(app: AppHandle, mode: &str) {
+    let mode_owned = mode.to_string();
     tauri::async_runtime::spawn(async move {
-        let _ = begin_screen_overlay(app, "region".into(), true, false, String::new()).await;
+        let _ = begin_screen_overlay(app, mode_owned, true, false, String::new()).await;
+    });
+}
+
+pub fn capture_full_from_shortcut(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let _ = capture_full_display(app, String::new(), true).await;
+    });
+}
+
+pub fn toggle_record_from_shortcut(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let active = app
+            .state::<CaptureState>()
+            .recording
+            .lock()
+            .unwrap()
+            .is_some();
+        if active {
+            let _ = stop_recording(app).await;
+        } else {
+            let _ =
+                begin_screen_overlay(app, "record-region".into(), true, false, String::new()).await;
+        }
     });
 }
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Bot, Link2, Pin, RefreshCw, SlidersHorizontal, Unlink } from "lucide-react";
+import { Bot, Link2, Pin, Radio, RefreshCw, SlidersHorizontal, Unlink } from "lucide-react";
 import { AiProviderLogo, UsageRing, type PinnedAiItem } from "../../components/AiNotchIcons";
 import { NumberStepper } from "../../components/NumberStepper";
 import { usePreferences } from "../../stores/preferences";
@@ -39,6 +39,8 @@ export type ProviderUsage = {
   totalCostUsd: number | null;
   planType: string;
   quotaNote: string;
+  quotaSource?: string;
+  lastSyncedSecs?: number | null;
   rateLimits: RateLimitWindow[];
   lastActiveMs: number;
 };
@@ -171,14 +173,26 @@ const PROVIDER_NAMES: Record<AiProviderId, string> = {
   codex: "Codex",
 };
 
+const SETUP_HINT: Record<string, string> = {
+  claude: "Install Claude Code",
+  codex: "Sign in with Codex CLI",
+  gemini: "Install Antigravity or agy CLI",
+};
+
+function providerHasData(p: ProviderUsage): boolean {
+  return p.rateLimits.length > 0 || p.totalTokens > 0 || p.sessionsCount > 0;
+}
+
 export function useAiUsage(active: boolean) {
   const [snapshot, setSnapshot] = useState<DevMonitorSnapshot | null>(null);
   const [error, setError] = useState("");
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (forceLive = false) => {
     setError("");
     try {
-      const snap = await invoke<DevMonitorSnapshot>("get_dev_monitor");
+      const snap = await invoke<DevMonitorSnapshot>(
+        forceLive ? "refresh_dev_monitor" : "get_dev_monitor",
+      );
       setSnapshot(snap);
     } catch (e) {
       setError(String(e));
@@ -214,7 +228,17 @@ export function computePinnedAiItems(
         id,
         name,
         percent: 0,
+        hasData: false,
         tooltip: `${name} · Reading usage…`,
+      };
+    }
+    if (!provider.available || !providerHasData(provider)) {
+      return {
+        id,
+        name,
+        percent: 0,
+        hasData: false,
+        tooltip: `${name} · No usage data yet`,
       };
     }
     const [weeklyRow, fiveRow] = resolveLimitRows(provider, budgets);
@@ -224,6 +248,7 @@ export function computePinnedAiItems(
       id,
       name,
       percent,
+      hasData: true,
       tooltip: `${name} · 5h ${fiveRow.remainingPercent}% left · Weekly ${weeklyRow.remainingPercent}% left (${isLive ? "Live" : "Estimated"})`,
     };
   });
@@ -236,7 +261,7 @@ export function AiPanel({
 }: {
   snapshot: DevMonitorSnapshot | null;
   error?: string;
-  onRefresh: () => void | Promise<void>;
+  onRefresh: (forceLive?: boolean) => void | Promise<void>;
 }) {
   const { preferences, ready, saving, save } = usePreferences();
   const [editBudgets, setEditBudgets] = useState(false);
@@ -283,6 +308,19 @@ export function AiPanel({
         <div className="tools-row">
           <button
             type="button"
+            className={"btn sm" + (preferences.aiLiveQuotaEnabled ? " primary" : "")}
+            disabled={!ready || saving}
+            title="Opt-in live quota sync using local Codex, Claude, and agy CLI auth"
+            onClick={() =>
+              void save({ aiLiveQuotaEnabled: !preferences.aiLiveQuotaEnabled }).then((ok) => {
+                if (ok) void onRefresh(true);
+              })
+            }
+          >
+            <Radio size={12} /> {preferences.aiLiveQuotaEnabled ? "Live on" : "Live sync"}
+          </button>
+          <button
+            type="button"
             className={"btn sm" + (editBudgets ? " primary" : "")}
             onClick={() => setEditBudgets((v) => !v)}
           >
@@ -292,7 +330,7 @@ export function AiPanel({
             type="button"
             className="btn sm"
             aria-label="Refresh AI usage"
-            onClick={() => void onRefresh()}
+            onClick={() => void onRefresh(true)}
           >
             <RefreshCw size={12} /> Refresh
           </button>
@@ -348,82 +386,137 @@ export function AiPanel({
           <span role="status">Reading local usage logs…</span>
         </div>
       ) : (
-        <div className="ai-list">
-          {snapshot.providers.map((p) => {
-            const rows = resolveLimitRows(p, budgets);
-            const hasLive = rows.some((r) => r.isLive);
-            const providerId = p.id as AiProviderId;
-            const isPinned = preferences.pinnedAiProviders.includes(providerId);
-            const claudeConnected = Boolean(snapshot.claudeStatuslineConnected);
-            return (
-              <div key={p.id} className="ui-section ai-provider-section">
-                <div className="agent-top">
-                  <div className="agent-title-group">
-                    <div className="agent-name-row">
-                      <AiProviderLogo id={p.id} size={15} />
-                      <strong>{p.name}</strong>
-                      <span className={"source-badge " + (hasLive ? "live" : "est")}>
-                        {hasLive ? "Live plan" : "Estimated"}
-                      </span>
-                    </div>
-                    <span className="status-note">
-                      {p.available
-                        ? `${p.activeModel} · ${formatTokens(p.todayTotalTokens)} today${p.todayCostUsd !== null ? ` · ~$${p.todayCostUsd.toFixed(2)}` : ""}`
-                        : "Not detected locally"}
-                    </span>
-                  </div>
-                  <div className="agent-top-right">
-                    {p.id === "claude" && p.available && (
-                      <button
-                        type="button"
-                        className={"bridge-btn" + (claudeConnected ? " connected" : "")}
-                        disabled={bridgeBusy}
-                        title={
-                          claudeConnected
-                            ? "Claude Code statusLine linked (click to disconnect)"
-                            : "Connect Claude Code statusLine for live 5h & weekly limits"
-                        }
-                        onClick={() => void toggleClaudeBridge(claudeConnected)}
-                      >
-                        {claudeConnected ? <Unlink size={11} /> : <Link2 size={11} />}
-                        <span>{claudeConnected ? "Live linked" : "Connect live"}</span>
-                      </button>
-                    )}
-                    <span className={"status-pill " + p.status}>{STATUS_LABEL[p.status]}</span>
-                    <button
-                      type="button"
-                      className={"pin-notch-btn" + (isPinned ? " pinned" : "")}
-                      aria-pressed={isPinned}
-                      aria-label={isPinned ? `Unpin ${p.name} from notch` : `Pin ${p.name} to notch`}
-                      title={isPinned ? "Unpin from notch" : "Pin to notch"}
-                      onClick={() => togglePin(providerId)}
-                    >
-                      <Pin size={12} />
-                    </button>
-                  </div>
-                </div>
+        (() => {
+          const detected = snapshot.providers
+            .filter((p) => p.available)
+            .sort((a, b) => Number(providerHasData(b)) - Number(providerHasData(a)));
+          const undetected = snapshot.providers.filter((p) => !p.available);
+          const claudeConnected = Boolean(snapshot.claudeStatuslineConnected);
 
-                <div className="limit-cards">
-                  {rows.map((row) => (
-                    <div key={row.key} className="limit-ring-row">
-                      <div className="limit-row-text">
-                        <span className="limit-row-title">{row.title}</span>
-                        <span className="limit-row-sub">{row.subtitle}</span>
+          return (
+            <div className="ai-list">
+              {detected.length === 0 && (
+                <div className="empty-panel">
+                  <Bot size={24} strokeWidth={1.5} />
+                  <span>No AI coding tools detected on this PC</span>
+                  <span className="ai-empty-sub">
+                    Peek tracks Claude Code, Codex, and Antigravity automatically. You can hide the
+                    AI tab in Settings → Visible Tools.
+                  </span>
+                </div>
+              )}
+
+              {detected.map((p) => {
+                const hasData = providerHasData(p);
+                const rows = hasData ? resolveLimitRows(p, budgets) : [];
+                const hasLive = rows.some((r) => r.isLive);
+                const providerId = p.id as AiProviderId;
+                const isPinned = preferences.pinnedAiProviders.includes(providerId);
+                return (
+                  <div key={p.id} className="ui-section ai-provider-section">
+                    <div className="agent-top">
+                      <div className="agent-title-group">
+                        <div className="agent-name-row">
+                          <AiProviderLogo id={p.id} size={15} />
+                          <strong>{p.name}</strong>
+                          <span className={"source-badge " + (hasLive ? "live" : "est")}>
+                            {hasData
+                              ? p.quotaSource || (hasLive ? "Live plan" : "Estimated")
+                              : "No data"}
+                          </span>
+                        </div>
+                        <span className="status-note">
+                          {hasData
+                            ? `${p.activeModel} · ${formatTokens(p.todayTotalTokens)} today${p.todayCostUsd !== null ? ` · ~$${p.todayCostUsd.toFixed(2)}` : ""}`
+                            : "Detected locally"}
+                        </span>
                       </div>
-                      <div
-                        className="limit-row-meter"
-                        aria-label={`${p.name} ${row.title}: ${row.remainingPercent}% remaining`}
-                      >
-                        <span className="limit-pct">{row.remainingPercent}%</span>
-                        <UsageRing percent={row.remainingPercent} size={26} strokeWidth={2.5} />
+                      <div className="agent-top-right">
+                        {p.id === "claude" && (
+                          <button
+                            type="button"
+                            className={"bridge-btn" + (claudeConnected ? " connected" : "")}
+                            disabled={bridgeBusy}
+                            title={
+                              claudeConnected
+                                ? "Claude Code statusLine linked (click to disconnect)"
+                                : "Connect Claude Code statusLine for live 5h & weekly limits"
+                            }
+                            onClick={() => void toggleClaudeBridge(claudeConnected)}
+                          >
+                            {claudeConnected ? <Unlink size={11} /> : <Link2 size={11} />}
+                            <span>{claudeConnected ? "Live linked" : "Connect live"}</span>
+                          </button>
+                        )}
+                        {hasData && (
+                          <span className={"status-pill " + p.status}>
+                            {STATUS_LABEL[p.status]}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className={"pin-notch-btn" + (isPinned ? " pinned" : "")}
+                          aria-pressed={isPinned}
+                          aria-label={
+                            isPinned ? `Unpin ${p.name} from notch` : `Pin ${p.name} to notch`
+                          }
+                          title={isPinned ? "Unpin from notch" : "Pin to notch"}
+                          onClick={() => togglePin(providerId)}
+                        >
+                          <Pin size={12} />
+                        </button>
                       </div>
+                    </div>
+
+                    {hasData ? (
+                      <div className="limit-cards">
+                        {rows.map((row) => (
+                          <div key={row.key} className="limit-ring-row">
+                            <div className="limit-row-text">
+                              <span className="limit-row-title">{row.title}</span>
+                              <span className="limit-row-sub">{row.subtitle}</span>
+                            </div>
+                            <div
+                              className="limit-row-meter"
+                              aria-label={`${p.name} ${row.title}: ${row.remainingPercent}% remaining`}
+                            >
+                              <span className="limit-pct">{row.remainingPercent}%</span>
+                              <UsageRing
+                                percent={row.remainingPercent}
+                                size={26}
+                                strokeWidth={2.5}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="ai-no-data-note">
+                        No sessions yet · enable Live sync or run a prompt
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {undetected.length > 0 && (
+                <div className="ai-undetected-list">
+                  {undetected.map((p) => (
+                    <div key={p.id} className="ai-undetected-row">
+                      <span className="ai-undetected-left">
+                        <AiProviderLogo id={p.id} size={13} />
+                        <strong>{p.name}</strong>
+                      </span>
+                      <span className="ai-undetected-hint">
+                        Not detected · {SETUP_HINT[p.id] ?? "Install CLI"}
+                      </span>
                     </div>
                   ))}
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              )}
+            </div>
+          );
+        })()
       )}
 
       {(bridgeError || error) && (

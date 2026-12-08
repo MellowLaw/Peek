@@ -1,6 +1,35 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
-import type { MonitorInfo, PanelId, Preferences, ShortcutStates } from "../types/peek";
+import type { MonitorInfo, PanelId, Preferences, ShortcutId, ShortcutStates } from "../types/peek";
+
+export const DEFAULT_SHORTCUTS: Record<ShortcutId, string> = {
+  toggle: "Ctrl+Alt+Space",
+  captureRegion: "Ctrl+Alt+S",
+  captureFull: "Ctrl+Alt+P",
+  captureOcr: "Ctrl+Alt+O",
+  captureColor: "Ctrl+Alt+I",
+  captureRecord: "Ctrl+Alt+R",
+  openMusic: "Ctrl+Alt+M",
+  openAi: "Ctrl+Alt+A",
+  openFiles: "Ctrl+Alt+F",
+  openClipboard: "Ctrl+Alt+V",
+  openNotes: "Ctrl+Alt+N",
+  openTimer: "Ctrl+Alt+T",
+  openControls: "Ctrl+Alt+C",
+  openCamera: "Ctrl+Alt+K",
+  toggleMicMute: "Ctrl+Alt+U",
+  toggleMasterMute: "Ctrl+Alt+0",
+  toggleDnd: "Ctrl+Alt+D",
+  openFloatingNote: "Ctrl+Alt+J",
+  openFloatingCamera: "Ctrl+Alt+W",
+  mediaPlayPause: "",
+  mediaNext: "",
+  mediaPrev: "",
+  snapLeft: "",
+  snapRight: "",
+  snapMaximize: "",
+  snapCenter: "",
+};
 
 export const DEFAULT_PANELS: PanelId[] = [
   "music",
@@ -12,7 +41,6 @@ export const DEFAULT_PANELS: PanelId[] = [
   "clipboard",
   "timer",
   "notes",
-  "launcher",
   "notifications",
   "settings",
 ];
@@ -30,6 +58,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   enabledPanels: DEFAULT_PANELS,
   toggleShortcut: "Ctrl+Alt+Space",
   captureShortcut: "Ctrl+Alt+S",
+  shortcuts: DEFAULT_SHORTCUTS,
   lyricsEnabled: true,
   idleLyricsEnabled: true,
   autostart: false,
@@ -44,6 +73,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   localApiToken: "",
   pinnedRepos: [],
   pinnedAiProviders: [],
+  pinnedIdleWidgets: [],
+  aiLiveQuotaEnabled: false,
   aiBudgets: {
     claude5hTokens: 25_000_000,
     claudeWeeklyTokens: 150_000_000,
@@ -56,11 +87,12 @@ export const DEFAULT_PREFERENCES: Preferences = {
   skippedUpdateVersion: "",
 };
 
-const DEFAULT_SHORTCUTS: ShortcutStates = {
+const DEFAULT_SHORTCUT_STATES: ShortcutStates = {
   toggle: false,
   capture: false,
   toggleError: "",
   captureError: "",
+  entries: {},
 };
 
 type PreferencesState = {
@@ -82,13 +114,13 @@ export const usePreferences = create<PreferencesState>((set, get) => ({
   saving: false,
   error: "",
   monitors: [],
-  shortcuts: DEFAULT_SHORTCUTS,
+  shortcuts: DEFAULT_SHORTCUT_STATES,
   load: async () => {
     try {
       const [preferences, monitors, shortcuts] = await Promise.all([
         invoke<Preferences>("get_preferences"),
         invoke<MonitorInfo[]>("list_monitors").catch(() => [] as MonitorInfo[]),
-        invoke<ShortcutStates>("shortcut_states").catch(() => DEFAULT_SHORTCUTS),
+        invoke<ShortcutStates>("shortcut_states").catch(() => DEFAULT_SHORTCUT_STATES),
       ]);
       set({ preferences, monitors, shortcuts, ready: true, error: "" });
     } catch (error) {
