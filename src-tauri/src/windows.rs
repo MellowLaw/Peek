@@ -452,6 +452,16 @@ pub fn clear_island_region(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+/// Wait for the next DWM vertical blank (native monitor VSync: 60/120/144/240Hz).
+/// Falls back to an 8ms sleep if DWM composition is unavailable or returns immediately.
+pub fn wait_for_vsync() {
+    let t0 = std::time::Instant::now();
+    let ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
+    if !ok || t0.elapsed() < std::time::Duration::from_millis(2) {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
 /// Read the current global cursor position in physical screen coordinates.
 pub fn cursor_position() -> Option<(i32, i32)> {
     use windows::Win32::Foundation::POINT;

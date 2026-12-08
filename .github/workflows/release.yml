@@ -51,8 +51,8 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - **Eliminated Open/Close Black Box Flash**: Replaced the padded static transition region with a native Rust `SetWindowRgn` animator enforcing `SetWindowRgn ⊆ painted .notch-shell` on every frame so zero black borders or black close boxes appear in **On hover** or **Always** mode
-            - **Smooth Native Close & Open**: Closing to hidden now smoothly collapses the real painted panel before clearing the region to `0×0`, and opening waits for WebView2 to paint the full target panel before smoothly expanding `SetWindowRgn`
+            - **Fixed Idle Pill Wrapping & Clipping**: Prevented the idle clock from wrapping onto two lines and fixed idle-pin width measurement so pinned widgets and time sit cleanly inside the notch with balanced margins
+            - **Native VSync Concave-Ear Transitions**: Paced open/close animations with Windows DWM VSync (`DwmFlush`) and `easeOutQuart`, kept concave top ears attached throughout every frame, and added a smooth content dissolve on close while preserving zero black-box artifacts
 
             ### How to Download & Install
 

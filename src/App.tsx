@@ -1,5 +1,15 @@
 import type React from "react";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -38,7 +48,15 @@ import {
 import { useActivity } from "./stores/activity";
 import { usePreferences } from "./stores/preferences";
 import { useUpdater } from "./stores/updater";
-import type { Accent, AutoCloseMode, Mode, OngoingBadge, PanelId, SizePreset } from "./types/peek";
+import type {
+  Accent,
+  AutoCloseMode,
+  IdleWidgetId,
+  Mode,
+  OngoingBadge,
+  PanelId,
+  SizePreset,
+} from "./types/peek";
 
 const FilesPanel = lazy(() => import("./features/files/FilesPanel").then((m) => ({ default: m.FilesPanel })));
 const CapturePanel = lazy(() =>
@@ -88,19 +106,12 @@ const MAX_EXPANDED_HEIGHT: Record<SizePreset, number> = {
   large: 480,
 };
 
-const EXPAND_SPRING = {
-  type: "spring" as const,
-  stiffness: 360,
-  damping: 25,
-  mass: 0.78,
-};
-
-const COLLAPSE_SPRING = {
-  type: "spring" as const,
-  stiffness: 360,
-  damping: 30,
-  mass: 0.72,
-};
+function estimateIdlePinsWidth(widgets: IdleWidgetId[], aiCount: number): number {
+  if (widgets.length === 0 && aiCount === 0) return 108;
+  const raw = 120 + widgets.length * 54 + aiCount * 46;
+  const clamped = Math.max(108, Math.min(540, raw));
+  return clamped % 2 === 0 ? clamped : clamped + 1;
+}
 
 type FileDragPayload = {
   kind: "enter" | "over" | "leave" | "drop";
@@ -121,10 +132,10 @@ function logicalDimensions(
       return { width: 120, height: 0, radius: 14 };
     case "idle":
       if (idlePinsWidth && idlePinsWidth > 108) {
-        return { width: idlePinsWidth, height: 32, radius: 17 };
+        return { width: idlePinsWidth, height: 32, radius: 16 };
       }
       return pinnedAiCount && pinnedAiCount > 0
-        ? { width: 118 + pinnedAiCount * 46, height: 32, radius: 17 }
+        ? { width: 118 + pinnedAiCount * 46, height: 32, radius: 16 }
         : { width: 108, height: 30, radius: 16 };
     case "lyrics":
       return { width: idleLyricsWidth ?? 220, height: 38, radius: 20 };
@@ -292,7 +303,7 @@ export function App() {
   const [idleMetrics, setIdleMetrics] = useState<IdleMetricsMini | null>(null);
   const [idleAudio, setIdleAudio] = useState<IdleAudioMini | null>(null);
   const [shelfCount, setShelfCount] = useState(0);
-  const [growingTransition, setGrowingTransition] = useState(true);
+  const [closingVisual, setClosingVisual] = useState(false);
   const [error, setError] = useState("");
   const [panel, setPanel] = useState<PanelId>("music");
   const [visible, setVisible] = useState(true);
@@ -326,6 +337,7 @@ export function App() {
   expandedHeightRef.current = expandedHeight;
   const lyricsWidthRef = useRef(lyricsWidth);
   const idlePinsWidthRef = useRef(idlePinsWidth);
+  const lastMeasuredPinsSigRef = useRef("");
   const idlePillRef = useRef<HTMLDivElement>(null);
   const expandedMeasureRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<PanelId>(panel);
@@ -422,6 +434,7 @@ export function App() {
         opts?.targetWidthOverride ?? idlePinsWidthRef.current,
       );
       const isGrowing = nextDims.width * nextDims.height >= prevDims.width * prevDims.height;
+      const isCrossModeShrink = prevMode !== next && !isGrowing && prevMode !== "hidden";
 
       requestedMode.current = next;
       const version = ++requestVersion.current;
@@ -429,7 +442,7 @@ export function App() {
         !usePreferences.getState().preferences.reducedMotion &&
         !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-      setGrowingTransition(isGrowing);
+      setClosingVisual(animate && isCrossModeShrink);
       setHiddenSettled(false);
 
       try {
@@ -444,6 +457,7 @@ export function App() {
           },
         );
         if (version !== requestVersion.current) return;
+        setClosingVisual(false);
         const { token, deferRegion } = prepared;
         activeTransitionRef.current = {
           token,
@@ -483,6 +497,7 @@ export function App() {
         }
       } catch (failure) {
         if (version === requestVersion.current) {
+          setClosingVisual(false);
           setError(String(failure));
         }
       }
@@ -604,9 +619,21 @@ export function App() {
     };
   }, [needIdleFiles]);
 
-  // Dynamically size the idle pill when idle widgets or AI rings are pinned.
+  const idlePinsSig = `${pinnedIdleWidgets.join(",")}|${pinnedAiItems.length}`;
+
+  // Pre-seed an estimated idle width if pins change while expanded so closing glides straight to target.
   useEffect(() => {
+    if (!hasIdlePins || mode === "idle") return;
+    if (idlePinsSig === lastMeasuredPinsSigRef.current) return;
+    const est = estimateIdlePinsWidth(pinnedIdleWidgets, pinnedAiItems.length);
+    idlePinsWidthRef.current = est;
+    setIdlePinsWidth(est);
+  }, [hasIdlePins, mode, idlePinsSig, pinnedIdleWidgets, pinnedAiItems.length]);
+
+  // Dynamically size the idle pill before paint using the exact unwrapped content width.
+  useLayoutEffect(() => {
     if (!hasIdlePins) {
+      lastMeasuredPinsSigRef.current = "";
       if (idlePinsWidthRef.current !== 108) {
         idlePinsWidthRef.current = 108;
         setIdlePinsWidth(108);
@@ -619,10 +646,11 @@ export function App() {
     const el = idlePillRef.current;
     if (!el || mode !== "idle") return;
     const measure = () => {
-      const raw = Math.ceil(el.scrollWidth) + 2;
-      const clamped = Math.max(108, Math.min(460, raw));
+      const raw = Math.ceil(el.getBoundingClientRect().width);
+      const clamped = Math.max(108, Math.min(540, raw));
       const aligned = clamped % 2 === 0 ? clamped : clamped + 1;
-      if (Math.abs(aligned - idlePinsWidthRef.current) < 4) return;
+      lastMeasuredPinsSigRef.current = idlePinsSig;
+      if (Math.abs(aligned - idlePinsWidthRef.current) < 2) return;
       idlePinsWidthRef.current = aligned;
       setIdlePinsWidth(aligned);
       if (requestedMode.current === "idle") {
@@ -636,6 +664,7 @@ export function App() {
   }, [
     hasIdlePins,
     mode,
+    idlePinsSig,
     pinnedIdleWidgets,
     pinnedAiItems.length,
     idleMetrics,
@@ -983,11 +1012,6 @@ export function App() {
   );
   const maxPanelHeight =
     MAX_EXPANDED_HEIGHT[preferences.sizePreset] - (activity.ongoing.length > 0 ? 96 : 64);
-  const springTransition = reduceMotion
-    ? { duration: 0 }
-    : growingTransition
-      ? EXPAND_SPRING
-      : COLLAPSE_SPRING;
   const contentViewKey =
     mode === "hidden"
       ? "hidden"
@@ -1053,6 +1077,7 @@ export function App() {
             "notch-shell " +
             (mode === "hidden" ? "mode-hidden" : mode) +
             (mode === "hidden" && hiddenSettled ? " hidden-settled" : "") +
+            (closingVisual ? " is-closing" : "") +
             (musicThemeActive ? " music-themed" : "")
           }
           style={{
@@ -1064,7 +1089,6 @@ export function App() {
             opacity: mode === "hidden" && hiddenSettled ? 0 : 1,
           }}
           initial={false}
-          transition={springTransition}
           onMouseEnter={() => {
             clearTimeout(leavePreviewTimer.current);
             clearTimeout(autoCloseTimer.current);
@@ -1144,12 +1168,18 @@ export function App() {
           <motion.div
             key={contentViewKey}
             className="notch-inner"
-            initial={reduceMotion ? false : { opacity: 0, scale: 0.985 }}
-            animate={{ opacity: 1, scale: 1 }}
+            initial={
+              reduceMotion ? false : { opacity: 0, y: mode === "expanded" ? -4 : 0, scale: 0.985 }
+            }
+            animate={{ opacity: 1, y: 0, scale: 1 }}
             transition={
               reduceMotion
                 ? { duration: 0 }
-                : { duration: 0.14, ease: [0.22, 1, 0.36, 1] }
+                : {
+                    duration: mode === "expanded" ? 0.17 : 0.13,
+                    delay: mode === "expanded" ? 0.035 : 0,
+                    ease: [0.16, 1, 0.3, 1],
+                  }
             }
           >
             {mode === "hidden" ? (
@@ -1244,7 +1274,6 @@ export function App() {
                 />
               ) : hasIdlePins ? (
                 <div
-                  ref={idlePillRef}
                   className="pill idle-with-ai"
                   role="button"
                   tabIndex={0}
@@ -1257,19 +1286,21 @@ export function App() {
                   }}
                   aria-label="Open Peek"
                 >
-                  <span className="notch-clock">{clockTime}</span>
-                  <span className="idle-ai-divider" aria-hidden="true" />
-                  <IdlePinStrip
-                    widgets={pinnedIdleWidgets}
-                    dateLabel={dateLabel}
-                    metrics={idleMetrics}
-                    audio={idleAudio}
-                    unreadAlerts={activity.unreadCount}
-                    dnd={preferences.doNotDisturb}
-                    shelfCount={shelfCount}
-                    onOpenPanel={openPanel}
-                  />
-                  <PinnedAiStrip items={pinnedAiItems} onOpenAi={() => openPanel("ai")} />
+                  <div ref={idlePillRef} className="idle-pill-content">
+                    <span className="notch-clock">{clockTime}</span>
+                    <span className="idle-ai-divider" aria-hidden="true" />
+                    <IdlePinStrip
+                      widgets={pinnedIdleWidgets}
+                      dateLabel={dateLabel}
+                      metrics={idleMetrics}
+                      audio={idleAudio}
+                      unreadAlerts={activity.unreadCount}
+                      dnd={preferences.doNotDisturb}
+                      shelfCount={shelfCount}
+                      onOpenPanel={openPanel}
+                    />
+                    <PinnedAiStrip items={pinnedAiItems} onOpenAi={() => openPanel("ai")} />
+                  </div>
                 </div>
               ) : (
                 <button

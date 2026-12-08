@@ -154,9 +154,28 @@ fn ear_logical_for(mode: Mode) -> f64 {
     }
 }
 
-pub(crate) fn ease_out_cubic(t: f64) -> f64 {
+pub(crate) fn ease_out_quart(t: f64) -> f64 {
     let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
+    1.0 - u * u * u * u
+}
+
+pub(crate) fn animated_ear_logical(h: f64) -> f64 {
+    if h >= 12.0 {
+        EAR_LOGICAL_PX.min(h * 0.5)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn transition_duration_ms(from: (f64, f64), to: (f64, f64), growing: bool) -> u64 {
+    let delta = (to.0 - from.0).abs().max((to.1 - from.1).abs());
+    let t = ((delta - 32.0) / 260.0).clamp(0.0, 1.0);
+    let (min_ms, max_ms) = if growing {
+        (100.0, 185.0)
+    } else {
+        (95.0, 145.0)
+    };
+    (min_ms + (max_ms - min_ms) * t).round() as u64
 }
 
 /// Compute the largest `SetWindowRgn` size that is guaranteed to stay inside BOTH the outgoing
@@ -740,8 +759,10 @@ async fn apply_region_frame(
             let res = if w < 2.0 || h < 2.0 {
                 crate::windows::clear_island_region(&target).map(|_| true)
             } else {
-                let rw = even_px(w * scale).min(stage_size.width);
+                let ear_log = animated_ear_logical(h);
+                let rw = even_px((w + 2.0 * ear_log) * scale).min(stage_size.width);
                 let rh = ((h * scale).round() as u32).clamp(2, stage_size.height);
+                let ear_px = (ear_log * scale).round() as i32;
                 crate::windows::set_island_region(
                     &target,
                     stage_size.width,
@@ -749,7 +770,7 @@ async fn apply_region_frame(
                     rh,
                     scale,
                     r.max(8.0),
-                    0,
+                    ear_px,
                     true,
                 )
                 .map(|_| true)
@@ -797,7 +818,7 @@ async fn animate_region_to(
         }
         let elapsed = start.elapsed();
         let p = (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0);
-        let e = ease_out_cubic(p);
+        let e = ease_out_quart(p);
         let cur_w = from.0 + (to.0 - from.0) * e;
         let cur_h = from.1 + (to.1 - from.1) * e;
         let cur_r = from.2 + (to.2 - from.2) * e;
@@ -809,6 +830,9 @@ async fn animate_region_to(
         if p >= 1.0 {
             return Ok(true);
         }
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(crate::windows::wait_for_vsync).await;
+        #[cfg(not(windows))]
         tokio::time::sleep(Duration::from_millis(8)).await;
     }
 }
@@ -877,7 +901,11 @@ pub async fn prepare_island_transition(
     );
 
     if cur.0 > safe_w + 0.5 || cur.1 > safe_h + 0.5 {
-        let dur = if do_animate { 115 } else { 0 };
+        let dur = if do_animate {
+            transition_duration_ms((cur.0, cur.1), (safe_w, safe_h), false)
+        } else {
+            0
+        };
         let to_target = if matches!(mode, Mode::Hidden) {
             (safe_w.max(cur.0.min(120.0)), 0.0, 14.0)
         } else {
@@ -943,7 +971,7 @@ pub async fn prepare_island_transition(
             }
 
             #[cfg(windows)]
-            let res: Result<(), String> = (|| {
+            let res: Result<bool, String> = (|| {
                 let woke_from_hidden = if !user_hidden && !overlay_active {
                     crate::windows::set_island_window_visible_raw(
                         &target,
@@ -965,21 +993,48 @@ pub async fn prepare_island_transition(
                 if should_focus {
                     target.set_focus().map_err(|error| error.to_string())?;
                 }
-                Ok(())
+                let already_at_target = !woke_from_hidden
+                    && (safe_w - next_w).abs() < 0.5
+                    && (safe_h - next_h).abs() < 0.5;
+                if already_at_target {
+                    apply_settled_region(&target, mode, next_w, next_h, metrics)?;
+                    *target
+                        .app_handle()
+                        .state::<CurrentRegionLogical>()
+                        .0
+                        .lock()
+                        .unwrap() = (next_w, next_h, next_r);
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
             })();
             #[cfg(not(windows))]
-            let res: Result<(), String> = (|| {
+            let res: Result<bool, String> = (|| {
                 target
                     .set_focusable(should_focus)
                     .map_err(|error| error.to_string())?;
                 if should_focus {
                     target.set_focus().map_err(|error| error.to_string())?;
                 }
-                Ok(())
+                let already_at_target =
+                    (safe_w - next_w).abs() < 0.5 && (safe_h - next_h).abs() < 0.5;
+                if already_at_target {
+                    apply_settled_region(&target, mode, next_w, next_h, metrics)?;
+                    *target
+                        .app_handle()
+                        .state::<CurrentRegionLogical>()
+                        .0
+                        .lock()
+                        .unwrap() = (next_w, next_h, next_r);
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
             })();
-            let _ = send.send(res.map(|_| PrepareTransitionResult {
+            let _ = send.send(res.map(|defer_region| PrepareTransitionResult {
                 token,
-                defer_region: true,
+                defer_region,
             }));
         })
         .map_err(|error| error.to_string())?;
@@ -1020,7 +1075,11 @@ pub async fn reveal_island_region(
         cur
     };
     if start.0 < next_w - 0.5 || start.1 < next_h - 0.5 {
-        let dur = if do_animate { 140 } else { 0 };
+        let dur = if do_animate {
+            transition_duration_ms((start.0, start.1), (next_w, next_h), true)
+        } else {
+            0
+        };
         let still_active = animate_region_to(
             &window,
             token,
@@ -1111,6 +1170,18 @@ pub async fn settle_island_transition(
                     .map_err(|error| error.to_string())?;
                 Ok(true)
             });
+            if matches!(res, Ok(true)) {
+                *target
+                    .app_handle()
+                    .state::<CurrentRegionLogical>()
+                    .0
+                    .lock()
+                    .unwrap() = if matches!(mode, Mode::Hidden) {
+                    (0.0, 0.0, 14.0)
+                } else {
+                    (next_w, next_h, mode_corner_radius(mode))
+                };
+            }
             let _ = send.send(res);
         })
         .map_err(|error| error.to_string())?;
@@ -1207,6 +1278,18 @@ pub async fn set_island_mode(
                 }
                 Ok(true)
             });
+            if matches!(result, Ok(true)) {
+                *target
+                    .app_handle()
+                    .state::<CurrentRegionLogical>()
+                    .0
+                    .lock()
+                    .unwrap() = if matches!(mode, Mode::Hidden) {
+                    (0.0, 0.0, 14.0)
+                } else {
+                    (w, h, mode_corner_radius(mode))
+                };
+            }
             let _ = send.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -1267,8 +1350,46 @@ mod tests {
             safe_pre_paint_region((564.0, 230.0), (504.0, 424.0), false),
             (504.0, 230.0)
         );
-        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
-        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
-        assert!(ease_out_cubic(0.5) > 0.5);
+        assert!((ease_out_quart(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_quart(1.0) - 1.0).abs() < 1e-6);
+        assert!(ease_out_quart(0.5) > 0.9);
+    }
+
+    #[test]
+    fn animated_ear_stays_inside_painted_concave_ear_bounds() {
+        let painted_w = 504.0_f64;
+        let painted_ear = EAR_LOGICAL_PX;
+        let left_boundary = |w: f64, ear: f64, y: f64| -> f64 {
+            let dy = (ear - y).max(0.0);
+            -(w / 2.0 + ear) + (ear * ear - dy * dy).max(0.0).sqrt()
+        };
+
+        for (w, h) in [
+            (120.0, 12.0),
+            (180.0, 16.0),
+            (260.0, 32.0),
+            (496.0, 200.0),
+            (504.0, 320.0),
+        ] {
+            let ear_cur = animated_ear_logical(h);
+            assert!(ear_cur <= painted_ear + 1e-6);
+            let steps = 20;
+            for i in 0..=steps {
+                let y = ear_cur * (i as f64 / steps as f64);
+                let x_cur = left_boundary(w, ear_cur, y);
+                let x_painted = left_boundary(painted_w, painted_ear, y);
+                assert!(
+                    x_cur >= x_painted - 1e-6,
+                    "w={w} h={h} y={y}: x_cur={x_cur} < x_painted={x_painted}"
+                );
+            }
+        }
+        assert_eq!(animated_ear_logical(8.0), 0.0);
+        let d_small = transition_duration_ms((240.0, 32.0), (260.0, 32.0), true);
+        let d_large_grow = transition_duration_ms((240.0, 32.0), (504.0, 360.0), true);
+        let d_large_shrink = transition_duration_ms((504.0, 360.0), (240.0, 32.0), false);
+        assert!((95..=185).contains(&d_small));
+        assert_eq!(d_large_grow, 185);
+        assert_eq!(d_large_shrink, 145);
     }
 }
