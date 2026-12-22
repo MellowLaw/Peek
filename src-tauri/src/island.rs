@@ -193,7 +193,8 @@ pub(crate) fn safe_pre_paint_region(
 }
 
 fn stage_physical_bounds(metrics: MonitorMetrics) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
-    let stage_w = even_px(STAGE_LOGICAL_W * metrics.scale).min(metrics.work_width.max(2) as u32);
+    let max_w = ((metrics.work_width.max(2) as u32) & !1).max(2);
+    let stage_w = even_px(STAGE_LOGICAL_W * metrics.scale).min(max_w);
     let stage_h = ((STAGE_LOGICAL_H * metrics.scale).round() as u32)
         .clamp(2, metrics.work_height.max(2) as u32);
     let pos = PhysicalPosition::new(
@@ -201,6 +202,38 @@ fn stage_physical_bounds(metrics: MonitorMetrics) -> (PhysicalPosition<i32>, Phy
         metrics.top,
     );
     (pos, PhysicalSize::new(stage_w, stage_h))
+}
+
+fn resolved_stage_and_scale(
+    window: &WebviewWindow,
+    metrics: MonitorMetrics,
+) -> Result<(PhysicalSize<u32>, f64), String> {
+    let (pos, stage_size) = stage_physical_bounds(metrics);
+    #[cfg(windows)]
+    {
+        let (cw, ch, scale) =
+            crate::windows::ensure_island_stage_aligned(window, pos, stage_size, metrics.scale)?;
+        Ok((PhysicalSize::new(cw, ch), scale))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, pos);
+        Ok((stage_size, metrics.scale))
+    }
+}
+
+async fn resolved_stage_and_scale_async(
+    window: &WebviewWindow,
+    metrics: MonitorMetrics,
+) -> Result<(PhysicalSize<u32>, f64), String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = send.send(resolved_stage_and_scale(&target, metrics));
+        })
+        .map_err(|e| e.to_string())?;
+    receive.await.map_err(|e| e.to_string())?
 }
 
 fn region_physical_size(
@@ -298,8 +331,11 @@ fn apply_settled_region(
         #[cfg(not(windows))]
         return Ok(());
     }
-    let (_pos, stage_size) = stage_physical_bounds(metrics);
-    let (rw, rh, ear_px) = region_physical_size(mode, logical_w, logical_h, metrics, stage_size);
+    let (stage_size, effective_scale) = resolved_stage_and_scale(window, metrics)?;
+    let mut effective_metrics = metrics;
+    effective_metrics.scale = effective_scale;
+    let (rw, rh, ear_px) =
+        region_physical_size(mode, logical_w, logical_h, effective_metrics, stage_size);
     let rounded_bottom = true;
     let radius_logical = mode_corner_radius(mode);
     #[cfg(windows)]
@@ -308,7 +344,7 @@ fn apply_settled_region(
         stage_size.width,
         rw,
         rh,
-        metrics.scale,
+        effective_scale,
         radius_logical,
         ear_px,
         rounded_bottom,
@@ -529,13 +565,12 @@ pub fn start_visibility_watcher(
                                 .clone();
                             if let Ok(mon) = select_monitor(&win, &pref_mon) {
                                 let scale = mon.scale_factor();
-                                let pos = mon.position();
-                                let size = mon.size();
-                                let center_x = pos.x + (size.width as i32) / 2;
+                                let area = mon.work_area();
+                                let center_x = area.position.x + (area.size.width as i32) / 2;
                                 let half_zone = (140.0 * scale).round() as i32;
-                                let top_threshold = pos.y + (6.0 * scale).round() as i32;
+                                let top_threshold = area.position.y + (6.0 * scale).round() as i32;
                                 let in_zone = cy <= top_threshold
-                                    && cy >= pos.y - 4
+                                    && cy >= area.position.y - 4
                                     && (cx - center_x).abs() <= half_zone;
                                 if in_zone {
                                     if fs_active {
@@ -648,7 +683,23 @@ pub fn focus_island_window(window: WebviewWindow) -> Result<(), String> {
     window.set_focus().map_err(|e| e.to_string())
 }
 
+static REANCHORING: AtomicBool = AtomicBool::new(false);
+
+struct ReanchorGuard;
+impl Drop for ReanchorGuard {
+    fn drop(&mut self) {
+        REANCHORING.store(false, Ordering::SeqCst);
+    }
+}
+
 pub async fn reanchor(app: &AppHandle) -> Result<(), String> {
+    if REANCHORING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _guard = ReanchorGuard;
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
@@ -664,7 +715,8 @@ pub async fn reanchor(app: &AppHandle) -> Result<(), String> {
     };
     let fs_suppressed =
         hide_in_fullscreen && app.state::<FullscreenActive>().0.load(Ordering::Relaxed);
-    let mut mode = *app.state::<CurrentMode>().0.lock().unwrap();
+    let prev_mode = *app.state::<CurrentMode>().0.lock().unwrap();
+    let mut mode = prev_mode;
     if (mode == Mode::Idle || mode == Mode::Lyrics) && (!always_visible || fs_suppressed) {
         mode = Mode::Hidden;
     } else if mode == Mode::Hidden && always_visible && !fs_suppressed {
@@ -672,26 +724,164 @@ pub async fn reanchor(app: &AppHandle) -> Result<(), String> {
     }
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
     let (pos, stage_size) = stage_physical_bounds(metrics);
+
+    let prev_size = *app.state::<CurrentLogicalSize>().0.lock().unwrap();
+    let (w, h) = if mode == prev_mode
+        && ((matches!(mode, Mode::Idle) && prev_size.0 > 108.0)
+            || matches!(mode, Mode::Lyrics)
+            || (matches!(mode, Mode::Expanded) && prev_size.0 >= 400.0))
+    {
+        resolve_logical_size(mode, preset, Some(prev_size.0), Some(prev_size.1))
+    } else {
+        resolve_logical_size(mode, preset, None, None)
+    };
+
+    *app.state::<CurrentMode>().0.lock().unwrap() = mode;
+    *app.state::<CurrentLogicalSize>().0.lock().unwrap() = (w, h);
+    let token = window
+        .state::<Transition>()
+        .0
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let expanded = matches!(mode, Mode::Expanded);
+    let fs_active = app.state::<FullscreenActive>().0.load(Ordering::Relaxed);
+    let user_hidden = app.state::<UserHidden>().0.load(Ordering::Relaxed);
+    let overlay_active = app
+        .try_state::<crate::capture::CaptureState>()
+        .is_some_and(|c| c.is_overlay_active());
+    #[cfg(windows)]
+    let drag_active = crate::drop_catcher::is_external_file_drag_active();
+    #[cfg(not(windows))]
+    let drag_active = false;
+    let focusable = expanded && !drag_active;
+
     let target = window.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     window
         .run_on_main_thread(move || {
+            if target.state::<Transition>().0.load(Ordering::SeqCst) != token {
+                let _ = send.send(Ok(()));
+                return;
+            }
             #[cfg(windows)]
-            let res = crate::windows::anchor_island_stage(&target, pos, stage_size);
+            let res = crate::windows::anchor_island_stage(&target, pos, stage_size)
+                .and_then(|_| {
+                    if !matches!(mode, Mode::Hidden) && !user_hidden && !overlay_active {
+                        crate::windows::set_island_window_visible_raw(
+                            &target,
+                            true,
+                            !drag_active && (fs_active || !matches!(mode, Mode::Idle)),
+                        )
+                        .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| crate::windows::enforce_frameless_popup(&target, focusable))
+                .and_then(|_| apply_settled_region(&target, mode, w, h, metrics))
+                .and_then(|_| {
+                    if matches!(mode, Mode::Hidden) && (fs_active || user_hidden) {
+                        let _ =
+                            crate::windows::set_island_window_visible_raw(&target, false, false)?;
+                    }
+                    Ok(())
+                });
             #[cfg(not(windows))]
             let res = target
                 .set_size(stage_size)
                 .and_then(|_| target.set_position(pos))
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+                .and_then(|_| apply_settled_region(&target, mode, w, h, metrics));
+            if res.is_ok() {
+                *target
+                    .app_handle()
+                    .state::<CurrentRegionLogical>()
+                    .0
+                    .lock()
+                    .unwrap() = if matches!(mode, Mode::Hidden) {
+                    (0.0, 0.0, 14.0)
+                } else {
+                    (w, h, mode_corner_radius(mode))
+                };
+            }
             let _ = send.send(res);
         })
         .map_err(|e| e.to_string())?;
     receive.await.map_err(|e| e.to_string())??;
-
-    let (w, h) = resolve_logical_size(mode, preset, None, None);
-    *app.state::<CurrentLogicalSize>().0.lock().unwrap() = (w, h);
-    let _ = set_island_mode(window, mode, false).await?;
     Ok(())
+}
+
+/// Lightweight display-topology watchdog that detects plugging/unplugging a 2nd monitor,
+/// primary display switches, resolution/DPI changes, or taskbar shifts, and re-anchors Peek.
+pub fn start_monitor_watchdog(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_monitors_sig: Option<String> = None;
+        let mut last_scale_milli: Option<i32> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let Some(window) = app.get_webview_window("main") else {
+                continue;
+            };
+            let pref_mon = app
+                .state::<PreferencesState>()
+                .0
+                .lock()
+                .unwrap()
+                .monitor_name
+                .clone();
+            if let Ok(monitors) = window.available_monitors() {
+                let sig = monitors
+                    .iter()
+                    .map(|m| {
+                        let p = m.position();
+                        let s = m.size();
+                        format!(
+                            "{}:{},{}:{}x{}:{}",
+                            m.name().map(String::as_str).unwrap_or(""),
+                            p.x,
+                            p.y,
+                            s.width,
+                            s.height,
+                            (m.scale_factor() * 1000.0).round() as i32
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+                if let Some(prev) = &last_monitors_sig {
+                    if prev != &sig {
+                        let _ = window.emit("monitors-changed", ());
+                    }
+                }
+                last_monitors_sig = Some(sig);
+            }
+            let Ok(metrics) = monitor_metrics(&window, &pref_mon) else {
+                continue;
+            };
+            let (pos, stage_size) = stage_physical_bounds(metrics);
+            let scale_milli = (metrics.scale * 1000.0).round() as i32;
+            let scale_changed = last_scale_milli.is_some_and(|prev| prev != scale_milli);
+            last_scale_milli = Some(scale_milli);
+
+            #[cfg(windows)]
+            let rect_drifted = crate::windows::window_rect(&window)
+                .map(|(l, t, r, b)| {
+                    l != pos.x
+                        || t != pos.y
+                        || (r - l) != stage_size.width as i32
+                        || (b - t) != stage_size.height as i32
+                })
+                .unwrap_or(false);
+            #[cfg(not(windows))]
+            let rect_drifted = {
+                let _ = (pos, stage_size);
+                false
+            };
+
+            if rect_drifted || scale_changed {
+                let _ = reanchor(&app).await;
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -890,7 +1080,7 @@ pub async fn prepare_island_transition(
     #[cfg(not(windows))]
     let drag_active = false;
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
-    let (_, stage_size) = stage_physical_bounds(metrics);
+    let (stage_size, effective_scale) = resolved_stage_and_scale_async(&window, metrics).await?;
     let do_animate = animate.unwrap_or(true);
 
     let cur = *app.state::<CurrentRegionLogical>().0.lock().unwrap();
@@ -915,7 +1105,7 @@ pub async fn prepare_island_transition(
             &window,
             token,
             stage_size,
-            metrics.scale,
+            effective_scale,
             cur,
             to_target,
             dur,
@@ -1063,7 +1253,7 @@ pub async fn reveal_island_region(
         (prefs.monitor_name.clone(), prefs.size_preset)
     };
     let metrics = monitor_metrics(&window, &preferred_monitor)?;
-    let (_, stage_size) = stage_physical_bounds(metrics);
+    let (stage_size, effective_scale) = resolved_stage_and_scale_async(&window, metrics).await?;
     let (next_w, next_h) = resolve_logical_size(mode, preset, target_width, target_height);
     let next_r = mode_corner_radius(mode);
     let do_animate = animate.unwrap_or(true);
@@ -1084,7 +1274,7 @@ pub async fn reveal_island_region(
             &window,
             token,
             stage_size,
-            metrics.scale,
+            effective_scale,
             start,
             (next_w, next_h, next_r),
             dur,
@@ -1391,5 +1581,32 @@ mod tests {
         assert!((95..=185).contains(&d_small));
         assert_eq!(d_large_grow, 185);
         assert_eq!(d_large_shrink, 145);
+    }
+
+    #[test]
+    fn stage_bounds_handles_mixed_dpi_negative_origin_and_odd_work_area() {
+        for (left, top, work_width, work_height, scale) in [
+            (-1920, 0, 1920, 1040, 1.0_f64),
+            (1920, -240, 2560, 1400, 1.25_f64),
+            (0, -1080, 1920, 1080, 1.5_f64),
+            (0, 0, 1365, 728, 1.25_f64), // odd work_width
+            (-2560, 0, 2560, 1440, 2.0_f64),
+        ] {
+            let m = MonitorMetrics {
+                left,
+                top,
+                work_width,
+                work_height,
+                scale,
+            };
+            let (pos, sz) = stage_physical_bounds(m);
+            assert_eq!(sz.width % 2, 0);
+            assert!(sz.width <= work_width as u32);
+            assert!(sz.height <= work_height as u32);
+            assert_eq!(pos.y, top);
+            let expected_mid = left + work_width / 2;
+            let actual_mid = pos.x + (sz.width as i32) / 2;
+            assert!((actual_mid - expected_mid).abs() <= 1);
+        }
     }
 }

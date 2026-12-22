@@ -2,7 +2,7 @@
 
 **Windows 10/11 Dynamic Island-style top-edge desktop utility notch built with Tauri 2 and React.**
 
-![Version](https://img.shields.io/badge/version-v0.4.3-080808?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.4.4-080808?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4?style=flat-square)
 ![Tauri](https://img.shields.io/badge/Tauri-2.12-24C8D8?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Win32%20%2F%20WinRT-DEA584?style=flat-square)
@@ -13,7 +13,7 @@
 ---
 
 <p align="center">
-  <img src="docs/media/peek-all-tabs-walkthrough.gif" alt="Peek v0.4.3 full walkthrough across all 11 Dynamic Island panels" width="680" />
+  <img src="docs/media/peek-all-tabs-walkthrough.gif" alt="Peek v0.4.4 full walkthrough across all 11 Dynamic Island panels" width="680" />
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## Overview
 
-**Peek** (`v0.4.3`) is a Windows 10/11 Dynamic Island-style desktop utility notch powered by **Tauri 2 (Rust / Win32 / WinRT)** and **React / TypeScript**. It docks at the top center of a chosen monitor inside a fixed `620x520` transparent stage masked with native Win32 `SetWindowRgn` concave ears and a paint-gated `SetWindowRgn` animator, expanding on hover, click, or hotkey (`Ctrl+Alt+Space`) without stealing active window focus. Across **11 lazy-loaded panels** (**Music**, **AI**, **Files**, **Capture**, **Cam**, **Controls**, **Clipboard**, **Timer**, **Notes**, **Alerts**, and **Settings**), frameless floating pop-out windows (`#float-camera`, `#float-note`, `#float-update`), and an opt-in loopback Bearer-authenticated Local Event API, Peek keeps everyday system controls, media playback, file staging, screen capture, and productivity utilities one glance away.
+**Peek** (`v0.4.4`) is a Windows 10/11 Dynamic Island-style desktop utility notch powered by **Tauri 2 (Rust / Win32 / WinRT)** and **React / TypeScript**. It docks at the top center of a chosen monitor inside a fixed `620x520` transparent stage masked with native Win32 `SetWindowRgn` concave ears and a paint-gated `SetWindowRgn` animator, expanding on hover, click, or hotkey (`Ctrl+Alt+Space`) without stealing active window focus. Across **11 lazy-loaded panels** (**Music**, **AI**, **Files**, **Capture**, **Cam**, **Controls**, **Clipboard**, **Timer**, **Notes**, **Alerts**, and **Settings**), frameless floating pop-out windows (`#float-camera`, `#float-note`, `#float-update`), and an opt-in loopback Bearer-authenticated Local Event API, Peek keeps everyday system controls, media playback, file staging, screen capture, and productivity utilities one glance away.
 
 ---
 
@@ -181,8 +181,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 2. Ensure `TAURI_SIGNING_PRIVATE_KEY` (and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are configured in GitHub Actions repository secrets.
 3. Commit and push a matching version tag:
    ```powershell
-   git tag v0.4.3
-   git push origin v0.4.3
+   git tag v0.4.4
+   git push origin v0.4.4
    ```
    `.github/workflows/release.yml` automatically builds, tests, signs, and publishes `Peek_<version>_x64-setup.exe` alongside `latest.json` for in-app auto-updates.
 

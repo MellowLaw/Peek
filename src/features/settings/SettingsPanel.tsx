@@ -312,7 +312,8 @@ function Keycaps({ combo }: { combo: string }) {
 }
 
 export function SettingsPanel() {
-  const { preferences, ready, saving, error, monitors, shortcuts, load, save } = usePreferences();
+  const { preferences, ready, saving, error, monitors, shortcuts, load, save, refreshMonitors } =
+    usePreferences();
   const updater = useUpdater();
   const [tab, setTab] = useState<"island" | "shortcuts" | "privacy">("island");
   const [recordingId, setRecordingId] = useState<ShortcutId | null>(null);
@@ -425,6 +426,10 @@ export function SettingsPanel() {
   useEffect(() => {
     refreshAutostart();
   }, [preferences.autostart, ready, refreshAutostart]);
+
+  useEffect(() => {
+    void refreshMonitors();
+  }, [refreshMonitors]);
 
   const flash = (msg: string) => {
     setNotice(msg);

@@ -311,6 +311,13 @@ fn main() {
             if window.label() != "main" {
                 return;
             }
+            if let WindowEvent::ScaleFactorChanged { .. } = event {
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = island::reanchor(&app).await;
+                });
+                return;
+            }
             if let WindowEvent::Focused(false) = event {
                 let app = window.app_handle();
                 let suppressed = {
@@ -565,6 +572,7 @@ fn main() {
                 initial_prefs.hide_in_fullscreen,
             ));
             app.manage(island::start_expanded_watchdog(app.handle().clone()));
+            island::start_monitor_watchdog(app.handle().clone());
 
             #[cfg(windows)]
             {

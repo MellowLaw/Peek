@@ -51,10 +51,9 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - **Fixed File Transfer Drag Crash**: Moved Win32 OLE `DoDragDrop` off the UI event loop onto a dedicated STA thread and hardened drag-in drop handling to eliminate crashes when transferring files
-            - **Standalone Hotkeys (`F1`–`F24`, `PrintScreen`, Numpad & Media Keys)**: Custom shortcuts now accept single function/special keys like `F2` without requiring a modifier, while still protecting normal typing keys
-            - **Volume Dial & Slider Scroll Lock**: Scrolling over the Audio dial, per-app mixer dials, or Brightness/Hover sliders now adjusts values smoothly without scrolling the panel underneath
-            - **Manual Memory Optimizer (`Controls → RAM`)**: Click the RAM readout in Controls to scan eligible minimized apps (`Notepad`, `Paint`, `Notepad++`, `SumatraPDF`) with safety checks, 5-second activity verification, explicit confirmation, and a 15-minute cooldown
+            - **Fixed 2-Display & Mixed-DPI Notch Cutouts**: Upgraded Win32 stage anchoring with 2-pass `SetWindowPos` (defeating `WM_DPICHANGED` overrides), synced WebView2 controller bounds to `GetClientRect`, and aligned `SetWindowRgn` against live HWND client dimensions and DPI
+            - **Live Display & DPI Watchdog**: Added `ScaleFactorChanged` handling and a background display-topology watchdog so plugging/unplugging a 2nd monitor, switching primary displays, or changing scaling automatically re-anchors Peek and refreshes the Settings Display picker
+            - **Fixed 2-Display Capture Overlay**: Added 2-pass `SetWindowPos` on the virtual-desktop overlay and vertical stagger alignment (`notch_top_ratio`) so the Capture toolbar stays flush on the active monitor across any 2-display arrangement
 
             ### How to Download & Install
 

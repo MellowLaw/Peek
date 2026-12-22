@@ -55,6 +55,7 @@ pub struct OverlayPayload {
     pub virtual_width: u32,
     pub virtual_height: u32,
     pub notch_center_ratio: f64,
+    pub notch_top_ratio: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -79,6 +80,7 @@ struct OverlaySession {
     image: RgbaImage,
     preview_data_url: String,
     notch_center_ratio: f64,
+    notch_top_ratio: f64,
 }
 
 struct ActiveSegment {
@@ -132,6 +134,13 @@ pub(crate) fn compute_notch_center_ratio(vx: i32, vw: i32, mx: i32, mw: i32) -> 
     }
     let center_x = mx as f64 + (mw as f64) * 0.5;
     ((center_x - vx as f64) / vw as f64).clamp(0.05, 0.95)
+}
+
+pub(crate) fn compute_notch_top_ratio(vy: i32, vh: i32, my: i32) -> f64 {
+    if vh <= 0 {
+        return 0.0;
+    }
+    ((my - vy) as f64 / vh as f64).clamp(0.0, 0.85)
 }
 
 pub(crate) fn local_timestamp() -> String {
@@ -611,9 +620,14 @@ pub async fn begin_screen_overlay(
         .unwrap()
         .monitor_name
         .clone();
-    let notch_center_ratio = resolve_monitor_rect(&app, &preferred_monitor)
-        .map(|(mx, _my, mw, _mh)| compute_notch_center_ratio(vx, vw, mx, mw))
-        .unwrap_or(0.5);
+    let (notch_center_ratio, notch_top_ratio) = resolve_monitor_rect(&app, &preferred_monitor)
+        .map(|(mx, my, mw, _mh)| {
+            (
+                compute_notch_center_ratio(vx, vw, mx, mw),
+                compute_notch_top_ratio(vy, vh, my),
+            )
+        })
+        .unwrap_or((0.5, 0.0));
 
     let is_color = mode == "color";
     #[cfg(windows)]
@@ -650,6 +664,7 @@ pub async fn begin_screen_overlay(
         virtual_width: vw as u32,
         virtual_height: vh as u32,
         notch_center_ratio,
+        notch_top_ratio,
     };
 
     *app.state::<CaptureState>().overlay.lock().unwrap() = Some(OverlaySession {
@@ -664,6 +679,7 @@ pub async fn begin_screen_overlay(
         image: img,
         preview_data_url,
         notch_center_ratio,
+        notch_top_ratio,
     });
 
     let overlay = if let Some(existing) = app.get_webview_window("capture-overlay") {
@@ -723,6 +739,7 @@ pub fn get_overlay_state(state: tauri::State<'_, CaptureState>) -> Option<Overla
             virtual_width: o.vw,
             virtual_height: o.vh,
             notch_center_ratio: o.notch_center_ratio,
+            notch_top_ratio: o.notch_top_ratio,
         })
 }
 
@@ -872,6 +889,7 @@ pub async fn complete_overlay_fullscreen(
         image: img,
         preview_data_url: String::new(),
         notch_center_ratio: 0.5,
+        notch_top_ratio: 0.0,
     };
     let (px, py, pw, ph) = crop_virtual_rect(&temp_session, mx, my, mw, mh)?;
     let cropped = image::imageops::crop_imm(&temp_session.image, px, py, pw, ph).to_image();
@@ -957,6 +975,7 @@ pub async fn complete_overlay_window(
         image: img,
         preview_data_url: String::new(),
         notch_center_ratio: 0.5,
+        notch_top_ratio: 0.0,
     };
     let (px, py, pw, ph) = crop_virtual_rect(&temp_session, wx, wy, ww, wh)?;
     let cropped = image::imageops::crop_imm(&temp_session.image, px, py, pw, ph).to_image();
@@ -1778,5 +1797,13 @@ mod tests {
         assert!((compute_notch_center_ratio(0, 3840, 1920, 1920) - 0.75).abs() < 1e-6);
         // Secondary monitor to the left (negative virtual X):
         assert!((compute_notch_center_ratio(-1920, 3840, 0, 1920) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn computes_notch_top_ratio_for_staggered_multi_monitor() {
+        // Aligned tops: ratio is 0.0.
+        assert!((compute_notch_top_ratio(0, 1080, 0) - 0.0).abs() < 1e-6);
+        // Secondary display above primary (virtual_y = -200, virtual_h = 1280, primary_y = 0):
+        assert!((compute_notch_top_ratio(-200, 1280, 0) - (200.0 / 1280.0)).abs() < 1e-6);
     }
 }

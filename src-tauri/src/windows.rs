@@ -297,32 +297,126 @@ pub fn enforce_frameless_popup(window: &WebviewWindow, focusable: bool) -> Resul
     Ok(())
 }
 
-/// Anchor Peek's fixed transparent stage HWND once (startup and monitor/DPI changes only),
-/// enforcing `WS_POPUP` frameless styles before positioning.
+/// Anchor Peek's fixed transparent stage HWND (startup and monitor/DPI changes),
+/// enforcing `WS_POPUP` frameless styles, defeating `WM_DPICHANGED` rect overrides with a
+/// second `SetWindowPos` when crossing mixed-DPI monitors, and syncing WebView2's bounds.
 pub fn anchor_island_stage(
     window: &WebviewWindow,
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
 ) -> Result<(), String> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
     enforce_frameless_popup(window, false)?;
     let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let win_hwnd = HWND(handle.0);
     let w = (size.width as i32).max(1);
     let h = (size.height as i32).max(1);
+
     unsafe {
-        if SetWindowPos(
-            handle.0,
-            std::ptr::null_mut(),
-            position.x,
-            position.y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().to_string());
+        let mut rc = RECT::default();
+        let needs_move = GetWindowRect(win_hwnd, &mut rc).is_err()
+            || rc.left != position.x
+            || rc.top != position.y
+            || (rc.right - rc.left) != w
+            || (rc.bottom - rc.top) != h;
+        if needs_move {
+            if SetWindowPos(
+                handle.0,
+                std::ptr::null_mut(),
+                position.x,
+                position.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // Crossing a mixed-DPI monitor boundary triggers synchronous WM_DPICHANGED where Tao
+            // applies Windows' suggested rect. Re-assert the exact physical target rect once settled.
+            let mut after = RECT::default();
+            if GetWindowRect(win_hwnd, &mut after).is_ok()
+                && (after.left != position.x
+                    || after.top != position.y
+                    || (after.right - after.left) != w
+                    || (after.bottom - after.top) != h)
+            {
+                let _ = SetWindowPos(
+                    handle.0,
+                    std::ptr::null_mut(),
+                    position.x,
+                    position.y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
         }
     }
+
+    let mut client_rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    unsafe {
+        let _ = GetClientRect(win_hwnd, &mut client_rc);
+    }
+    let _ = window.with_webview(move |wv| unsafe {
+        let _ = wv.controller().SetBounds(client_rc);
+    });
     Ok(())
+}
+
+/// Verify the island stage HWND matches `(position, size)` (re-anchoring if display topology or
+/// DPI shifted it) and return the actual live `(client_w, client_h, scale)` so `SetWindowRgn`
+/// always aligns pixel-for-pixel with WebView2's viewport.
+pub fn ensure_island_stage_aligned(
+    window: &WebviewWindow,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    fallback_scale: f64,
+) -> Result<(u32, u32, f64), String> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let win_hwnd = HWND(handle.0);
+    let w = (size.width as i32).max(1);
+    let h = (size.height as i32).max(1);
+
+    let mut rc = RECT::default();
+    let drifted = unsafe { GetWindowRect(win_hwnd, &mut rc).is_err() }
+        || rc.left != position.x
+        || rc.top != position.y
+        || (rc.right - rc.left) != w
+        || (rc.bottom - rc.top) != h;
+    if drifted {
+        anchor_island_stage(window, position, size)?;
+    }
+
+    let mut client_rc = RECT::default();
+    let (cw, ch) = if unsafe { GetClientRect(win_hwnd, &mut client_rc).is_ok() }
+        && client_rc.right > client_rc.left
+        && client_rc.bottom > client_rc.top
+    {
+        (
+            (client_rc.right - client_rc.left) as u32,
+            (client_rc.bottom - client_rc.top) as u32,
+        )
+    } else {
+        (size.width.max(2), size.height.max(2))
+    };
+
+    let actual_scale = window
+        .scale_factor()
+        .ok()
+        .filter(|s| *s > 0.25 && *s < 8.0)
+        .unwrap_or(fallback_scale);
+    Ok((cw, ch, actual_scale))
 }
 
 unsafe fn build_island_region(
@@ -755,6 +849,25 @@ pub fn set_window_bounds_raw(
             SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         )
         .map_err(|e| e.to_string())?;
+        // On multi-monitor mixed-DPI setups (e.g. secondary display at negative X/Y), the first
+        // SetWindowPos can trigger WM_DPICHANGED and shrink the overlay onto a single monitor.
+        let mut after = RECT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(win_hwnd, &mut after).is_ok()
+            && (after.left != x
+                || after.top != y
+                || (after.right - after.left) != w
+                || (after.bottom - after.top) != h)
+        {
+            let _ = WinSetWindowPos(
+                win_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
     }
 
     let mut client_rc = RECT {

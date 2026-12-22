@@ -855,6 +855,9 @@ export function App() {
       listen("preferences-updated", () => {
         void load();
       }),
+      listen("monitors-changed", () => {
+        void usePreferences.getState().refreshMonitors();
+      }),
       listen<boolean>("fullscreen-changed", ({ payload }) => setFullscreenActive(payload)),
       listen("top-edge-hover", () => {
         clearTimeout(leavePreviewTimer.current);

@@ -21,6 +21,7 @@ type OverlayPayload = {
   virtualWidth: number;
   virtualHeight: number;
   notchCenterRatio?: number;
+  notchTopRatio?: number;
 };
 
 type Point = { x: number; y: number };
@@ -405,6 +406,7 @@ export function CaptureOverlay() {
         className={"capture-notch-wrap" + (dragging ? " is-dragging" : "")}
         style={{
           left: `${((payload.notchCenterRatio ?? 0.5) * 100).toFixed(4)}%`,
+          top: `${((payload.notchTopRatio ?? 0) * 100).toFixed(4)}%`,
         }}
         onPointerDown={(e) => e.stopPropagation()}
         onPointerUp={(e) => e.stopPropagation()}
