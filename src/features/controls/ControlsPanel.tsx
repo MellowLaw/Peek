@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { AmpKnob } from "../../components/AmpKnob";
 import { SmoothSlider } from "../../components/SmoothSlider";
+import { MemoryPanel } from "./MemoryPanel";
 
 type AudioDeviceInfo = { id: string; name: string; isDefault: boolean };
 type AppAudioSession = { pid: number; name: string; volume: number; muted: boolean };
@@ -120,6 +121,7 @@ export function ControlsPanel() {
   const [audio, setAudio] = useState<AudioSnapshot | null>(null);
   const [displays, setDisplays] = useState<BrightnessDisplay[]>([]);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [connectivity, setConnectivity] = useState<ConnectivitySnapshot>({
     wifiAvailable: false,
     wifiOn: false,
@@ -433,6 +435,8 @@ export function ControlsPanel() {
 
   const defaultDeviceId = audio?.outputDevices.find((d) => d.isDefault)?.id ?? "";
 
+  if (memoryOpen) return <MemoryPanel back={() => setMemoryOpen(false)} />;
+
   return (
     <section aria-label="System controls" className="controls-bento">
       <div className="bento-top-grid">
@@ -673,20 +677,21 @@ export function ControlsPanel() {
               </div>
               <Sparkline values={cpuHistory} max={100} label="CPU usage trend" />
             </div>
-            <div className="bento-ram-row">
-              <div className="bento-ram-head">
-                <span className="bento-metric-k">RAM</span>
+            <button type="button" className="bento-ram-row" aria-label="Open memory optimizer"
+              title="Memory optimizer" onClick={() => setMemoryOpen(true)}>
+              <span className="bento-ram-head">
+                <span className="bento-metric-k">RAM <ChevronRight size={11} /></span>
                 <span>
                   {metrics.ramUsedGb}/{metrics.ramTotalGb}G ({metrics.ramPercent}%)
                 </span>
-              </div>
-              <div className="bento-bar-track">
-                <div
+              </span>
+              <span className="bento-bar-track">
+                <span
                   className="bento-bar-fill"
                   style={{ width: `${Math.min(100, Math.max(0, metrics.ramPercent))}%` }}
                 />
-              </div>
-            </div>
+              </span>
+            </button>
           </div>
 
           <div className="bento-tile bento-metric-card">

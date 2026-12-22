@@ -72,6 +72,7 @@ export function FilesPanel({
   const [qrInfo, setQrInfo] = useState<QrTransferInfo | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const dragCleanup = useRef<(() => void) | null>(null);
+  const draggingOutRef = useRef(false);
   const prevReceivedCountRef = useRef(0);
 
   const load = useCallback(async () => {
@@ -119,7 +120,7 @@ export function FilesPanel({
   }, [load]);
 
   const beginNativeDrag = (e: React.MouseEvent, dragIds: string[]) => {
-    if (e.button !== 0 || dragIds.length === 0) return;
+    if (e.button !== 0 || dragIds.length === 0 || draggingOutRef.current) return;
     e.preventDefault();
     dragCleanup.current?.();
     const startX = e.clientX;
@@ -133,9 +134,10 @@ export function FilesPanel({
       dragCleanup.current = null;
     };
     const onMove = (ev: MouseEvent) => {
-      if (started) return;
+      if (started || draggingOutRef.current) return;
       if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 4) {
         started = true;
+        draggingOutRef.current = true;
         cleanup();
         onDraggingOutChange?.(true);
         void invoke<ShelfItem[]>("start_file_drag", {
@@ -147,6 +149,7 @@ export function FilesPanel({
           })
           .catch((err) => setError(String(err)))
           .finally(() => {
+            draggingOutRef.current = false;
             onDraggingOutChange?.(false);
           });
       }

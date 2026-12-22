@@ -58,13 +58,32 @@ export function SmoothSlider({
 
   const stepBy = (deltaSteps: number) => {
     if (disabled) return;
-    const next = snapValue(clamped + deltaSteps * safeStep);
-    if (next !== clamped) {
+    const base = latestValRef.current;
+    const next = snapValue(base + deltaSteps * safeStep);
+    if (next !== base) {
       latestValRef.current = next;
       onChange(next);
       onCommit?.(next);
     }
   };
+
+  const wheelStateRef = useRef({ disabled, stepBy });
+  wheelStateRef.current = { disabled, stepBy };
+
+  useEffect(() => {
+    const el = railRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      const cur = wheelStateRef.current;
+      if (cur.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+      cur.stepBy(e.deltaY < 0 ? 1 : -1);
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, []);
 
   return (
     <div
@@ -154,11 +173,6 @@ export function SmoothSlider({
             onCommit?.(max);
           }
         }
-      }}
-      onWheel={(e) => {
-        if (disabled) return;
-        e.preventDefault();
-        stepBy(e.deltaY < 0 ? 1 : -1);
       }}
     >
       <div className="smooth-slider-track">

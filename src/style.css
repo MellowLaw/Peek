@@ -2126,6 +2126,35 @@ button:disabled, input:disabled, select:disabled {
 .bento-ram-row {
   display: grid;
   gap: 4px;
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+}
+.bento-ram-row .bento-bar-fill {
+  display: block;
+}
+.bento-ram-row:hover .bento-metric-k {
+  color: white;
+}
+.memory-view {
+  display: grid;
+  gap: 10px;
+  font-size: 12px;
+  color: #eee;
+}
+.memory-view :is([role="status"], .memory-list):empty {
+  display: none;
+}
+.memory-list {
+  display: grid;
+  gap: 5px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+.memory-list .btn {
+  justify-content: space-between;
+  min-height: 32px;
 }
 .bento-ram-head {
   display: flex;

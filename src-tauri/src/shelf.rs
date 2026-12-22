@@ -1015,10 +1015,11 @@ pub async fn convert_shelf_image(
 
 #[cfg(windows)]
 mod ole_drag {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::w;
     use windows::Win32::Foundation::{
         GlobalFree, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
-        DV_E_FORMATETC, E_NOTIMPL, HGLOBAL, POINT, S_FALSE, S_OK,
+        DV_E_FORMATETC, E_NOTIMPL, HGLOBAL, HWND, POINT, S_FALSE, S_OK,
     };
     use windows::Win32::System::Com::{
         IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
@@ -1032,11 +1033,46 @@ mod ole_drag {
         DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
     };
     use windows::Win32::UI::Shell::DROPFILES;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     use windows_core::{implement, Ref, HRESULT};
+
+    static DRAG_OUT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    struct DragInFlightGuard;
+    impl Drop for DragInFlightGuard {
+        fn drop(&mut self) {
+            DRAG_OUT_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct OleGuard(bool);
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { OleUninitialize() };
+            }
+        }
+    }
+
+    struct AttachInputGuard {
+        cur_tid: u32,
+        target_tid: u32,
+        attached: bool,
+    }
+    impl Drop for AttachInputGuard {
+        fn drop(&mut self) {
+            if self.attached {
+                unsafe {
+                    let _ = AttachThreadInput(self.cur_tid, self.target_tid, false);
+                }
+            }
+        }
+    }
 
     #[implement(IEnumFORMATETC)]
     struct HdropEnum {
@@ -1302,14 +1338,40 @@ mod ole_drag {
         }
     }
 
-    pub fn perform_drag_drop(paths: Vec<String>, prefer_move: bool) -> Result<bool, String> {
+    pub fn perform_drag_drop(
+        paths: Vec<String>,
+        prefer_move: bool,
+        main_hwnd_raw: isize,
+    ) -> Result<bool, String> {
+        if DRAG_OUT_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let _in_flight = DragInFlightGuard;
         let _drag_guard = crate::drop_catcher::begin_internal_drag();
         let _suppress = crate::windows::suppress_auto_close();
         unsafe {
             if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) == 0 {
                 return Ok(false);
             }
-            let ole_init = OleInitialize(None).is_ok();
+            let _ole = OleGuard(OleInitialize(None).is_ok());
+            let cur_tid = GetCurrentThreadId();
+            let main_tid = if main_hwnd_raw != 0 {
+                GetWindowThreadProcessId(HWND(main_hwnd_raw as _), None)
+            } else {
+                0
+            };
+            let attached = main_tid != 0
+                && main_tid != cur_tid
+                && AttachThreadInput(cur_tid, main_tid, true).as_bool();
+            let _attach = AttachInputGuard {
+                cur_tid,
+                target_tid: main_tid,
+                attached,
+            };
+
             let prefer_cf = RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16;
             let data_obj: IDataObject = FileDataObject {
                 paths,
@@ -1326,9 +1388,6 @@ mod ole_drag {
                 DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK,
                 &mut effect,
             );
-            if ole_init {
-                OleUninitialize();
-            }
             if hr == DRAGDROP_S_DROP {
                 Ok(true)
             } else if hr == DRAGDROP_S_CANCEL || hr.is_ok() {
@@ -1353,10 +1412,16 @@ pub async fn start_file_drag(
 
     #[cfg(windows)]
     {
+        let main_hwnd_raw = window.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
         let (tx, rx) = oneshot::channel();
-        window
-            .run_on_main_thread(move || {
-                let _ = tx.send(ole_drag::perform_drag_drop(paths, prefer_move));
+        std::thread::Builder::new()
+            .name("peek-ole-drag".into())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ole_drag::perform_drag_drop(paths, prefer_move, main_hwnd_raw)
+                }))
+                .unwrap_or_else(|_| Err("Drag-and-drop interrupted".into()));
+                let _ = tx.send(res);
             })
             .map_err(|e| e.to_string())?;
         let dropped = rx.await.map_err(|e| e.to_string())??;

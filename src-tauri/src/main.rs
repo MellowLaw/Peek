@@ -11,6 +11,8 @@ mod local_api;
 mod lyrical;
 #[cfg(windows)]
 mod media;
+#[cfg(windows)]
+mod memory;
 mod notifications;
 mod preferences;
 mod shelf;
@@ -359,7 +361,11 @@ fn main() {
                         paths: Vec::new(),
                     }),
                     DragDropEvent::Drop { paths, .. } => {
-                        shelf::ingest_dropped_paths(window.app_handle(), paths);
+                        let app_clone = window.app_handle().clone();
+                        let dropped_paths = paths.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            shelf::ingest_dropped_paths(&app_clone, &dropped_paths);
+                        });
                         Some(FileDragPayload {
                             kind: "drop",
                             paths: paths
@@ -451,6 +457,10 @@ fn main() {
             system_controls::get_brightness_displays,
             system_controls::set_display_brightness,
             system_controls::get_system_metrics,
+            #[cfg(windows)]
+            memory::memory_candidates,
+            #[cfg(windows)]
+            memory::optimize_memory,
             system_controls::snap_active_window,
             system_controls::open_windows_setting,
             system_controls::get_connectivity_state,

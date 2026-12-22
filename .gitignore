@@ -27,4 +27,5 @@ Desktop.ini
 
 # Internal planning docs and local reference assets (kept local only)
 AGENTS.md
-docs/
+docs/*
+!docs/media/

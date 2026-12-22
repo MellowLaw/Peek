@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 const MIN_DEG = -135;
 const MAX_DEG = 135;
@@ -31,6 +31,7 @@ export function AmpKnob({
   const moveDist = isSm ? 5 : 8;
   const wheelStep = isSm ? 4 : 3;
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragRef = useRef<{
     prevAngle: number | null;
@@ -40,6 +41,39 @@ export function AmpKnob({
   const clamped = Math.max(0, Math.min(100, Math.round(value)));
   const activeRatio = clamped / 100;
   const knobAngle = MIN_DEG + activeRatio * SWEEP_DEG;
+
+  const wheelStateRef = useRef({
+    clamped,
+    disabled: Boolean(disabled),
+    wheelStep,
+    onChange,
+  });
+  wheelStateRef.current = {
+    clamped,
+    disabled: Boolean(disabled),
+    wheelStep,
+    onChange,
+  };
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      const cur = wheelStateRef.current;
+      if (cur.disabled) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaY === 0) return;
+      const delta = e.deltaY < 0 ? cur.wheelStep : -cur.wheelStep;
+      const next = Math.max(0, Math.min(100, Math.round(cur.clamped + delta)));
+      if (next !== cur.clamped) {
+        cur.clamped = next;
+        cur.onChange(next);
+      }
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, []);
 
   function clampVal(v: number) {
     return Math.max(0, Math.min(100, Math.round(v)));
@@ -71,6 +105,7 @@ export function AmpKnob({
 
   return (
     <div
+      ref={rootRef}
       className={
         "amp-knob" +
         (isSm ? " is-sm" : "") +
@@ -142,12 +177,6 @@ export function AmpKnob({
       }}
       onDoubleClick={() => {
         if (!disabled) onToggleMute?.();
-      }}
-      onWheel={(e) => {
-        if (disabled) return;
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? wheelStep : -wheelStep;
-        onChange(clampVal(clamped + delta));
       }}
       onKeyDown={(e) => {
         if (disabled) return;

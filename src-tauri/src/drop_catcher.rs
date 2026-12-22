@@ -87,19 +87,21 @@ pub fn extract_hdrop_paths(data_obj: &IDataObject) -> Vec<PathBuf> {
             return Vec::new();
         };
         let mut paths = Vec::new();
-        let hdrop = HDROP(medium.u.hGlobal.0);
-        if !hdrop.0.is_null() {
-            let count = DragQueryFileW(hdrop, u32::MAX, None);
-            for idx in 0..count {
-                let len = DragQueryFileW(hdrop, idx, None);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; len as usize + 1];
-                let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
-                if copied > 0 {
-                    let os = OsString::from_wide(&buf[..copied as usize]);
-                    paths.push(PathBuf::from(os));
+        if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            if !hdrop.0.is_null() {
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if copied > 0 {
+                        let os = OsString::from_wide(&buf[..copied as usize]);
+                        paths.push(PathBuf::from(os));
+                    }
                 }
             }
         }
@@ -172,51 +174,59 @@ impl IDropTarget_Impl for DropCatcherTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let Some(data_obj) = pdataobj.as_ref() else {
-            unsafe { *pdweffect = DROPEFFECT_NONE };
-            return Ok(());
-        };
-        let hwnd = self.hwnd();
-        let paths = extract_hdrop_paths(data_obj);
-        if paths.is_empty() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(data_obj) = pdataobj.as_ref() else {
+                if !pdweffect.is_null() {
+                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                }
+                return;
+            };
+            let hwnd = self.hwnd();
+            let paths = extract_hdrop_paths(data_obj);
+            if paths.is_empty() {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.in_file_drag = false;
+                    st.rejected_this_press = true;
+                }
+                EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+                if !pdweffect.is_null() {
+                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                }
+                hide_catcher_hwnd(hwnd);
+                return;
+            }
+
+            let effect = DROPEFFECT_COPY;
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = effect };
+            }
+            EXTERNAL_DRAG_ACTIVE.store(true, Ordering::SeqCst);
+
+            if let Some(helper) = &self.helper {
+                unsafe {
+                    let _ = helper.DragEnter(hwnd, data_obj, &POINT { x: pt.x, y: pt.y }, effect);
+                }
+            }
+
+            let next_rect = expanded_drop_rect(&self.app);
             {
                 let mut st = self.state.lock().unwrap();
-                st.in_file_drag = false;
-                st.rejected_this_press = true;
+                st.in_file_drag = true;
+                if let Some(r) = next_rect {
+                    st.current_rect = r;
+                }
             }
-            EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
-            unsafe { *pdweffect = DROPEFFECT_NONE };
-            hide_catcher_hwnd(hwnd);
-            return Ok(());
-        }
-
-        let effect = DROPEFFECT_COPY;
-        unsafe { *pdweffect = effect };
-        EXTERNAL_DRAG_ACTIVE.store(true, Ordering::SeqCst);
-
-        if let Some(helper) = &self.helper {
-            unsafe {
-                let _ = helper.DragEnter(hwnd, data_obj, &POINT { x: pt.x, y: pt.y }, effect);
-            }
-        }
-
-        let next_rect = expanded_drop_rect(&self.app);
-        {
-            let mut st = self.state.lock().unwrap();
-            st.in_file_drag = true;
             if let Some(r) = next_rect {
-                st.current_rect = r;
+                position_catcher_hwnd(hwnd, r);
             }
-        }
-        if let Some(r) = next_rect {
-            position_catcher_hwnd(hwnd, r);
-        }
 
-        let path_strs: Vec<String> = paths
-            .iter()
-            .filter_map(|p| p.to_str().map(str::to_string))
-            .collect();
-        emit_drag(&self.app, "enter", path_strs);
+            let path_strs: Vec<String> = paths
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_string))
+                .collect();
+            emit_drag(&self.app, "enter", path_strs);
+        }));
         Ok(())
     }
 
@@ -226,39 +236,45 @@ impl IDropTarget_Impl for DropCatcherTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let active = self.state.lock().unwrap().in_file_drag;
-        let effect = if active {
-            DROPEFFECT_COPY
-        } else {
-            DROPEFFECT_NONE
-        };
-        unsafe { *pdweffect = effect };
-        if let Some(helper) = &self.helper {
-            unsafe {
-                let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, effect);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let active = self.state.lock().unwrap().in_file_drag;
+            let effect = if active {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = effect };
             }
-        }
+            if let Some(helper) = &self.helper {
+                unsafe {
+                    let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, effect);
+                }
+            }
+        }));
         Ok(())
     }
 
     fn DragLeave(&self) -> WinResult<()> {
-        let hwnd = self.hwnd();
-        let was_active = {
-            let mut st = self.state.lock().unwrap();
-            let prev = st.in_file_drag;
-            st.in_file_drag = false;
-            prev
-        };
-        EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
-        if let Some(helper) = &self.helper {
-            unsafe {
-                let _ = helper.DragLeave();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hwnd = self.hwnd();
+            let was_active = {
+                let mut st = self.state.lock().unwrap();
+                let prev = st.in_file_drag;
+                st.in_file_drag = false;
+                prev
+            };
+            EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+            if let Some(helper) = &self.helper {
+                unsafe {
+                    let _ = helper.DragLeave();
+                }
             }
-        }
-        hide_catcher_hwnd(hwnd);
-        if was_active {
-            emit_drag(&self.app, "leave", Vec::new());
-        }
+            hide_catcher_hwnd(hwnd);
+            if was_active {
+                emit_drag(&self.app, "leave", Vec::new());
+            }
+        }));
         Ok(())
     }
 
@@ -269,38 +285,47 @@ impl IDropTarget_Impl for DropCatcherTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let hwnd = self.hwnd();
-        {
-            let mut st = self.state.lock().unwrap();
-            st.in_file_drag = false;
-        }
-        EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
-        hide_catcher_hwnd(hwnd);
-
-        let paths = match pdataobj.as_ref() {
-            Some(obj) => {
-                if let Some(helper) = &self.helper {
-                    unsafe {
-                        let _ = helper.Drop(obj, &POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY);
-                    }
-                }
-                extract_hdrop_paths(obj)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hwnd = self.hwnd();
+            {
+                let mut st = self.state.lock().unwrap();
+                st.in_file_drag = false;
             }
-            None => Vec::new(),
-        };
+            EXTERNAL_DRAG_ACTIVE.store(false, Ordering::SeqCst);
+            hide_catcher_hwnd(hwnd);
 
-        if paths.is_empty() {
-            unsafe { *pdweffect = DROPEFFECT_NONE };
-            emit_drag(&self.app, "leave", Vec::new());
-        } else {
-            unsafe { *pdweffect = DROPEFFECT_COPY };
-            crate::shelf::ingest_dropped_paths(&self.app, &paths);
-            let path_strs: Vec<String> = paths
-                .iter()
-                .filter_map(|p| p.to_str().map(str::to_string))
-                .collect();
-            emit_drag(&self.app, "drop", path_strs);
-        }
+            let paths = match pdataobj.as_ref() {
+                Some(obj) => {
+                    if let Some(helper) = &self.helper {
+                        unsafe {
+                            let _ = helper.Drop(obj, &POINT { x: pt.x, y: pt.y }, DROPEFFECT_COPY);
+                        }
+                    }
+                    extract_hdrop_paths(obj)
+                }
+                None => Vec::new(),
+            };
+
+            if paths.is_empty() {
+                if !pdweffect.is_null() {
+                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                }
+                emit_drag(&self.app, "leave", Vec::new());
+            } else {
+                if !pdweffect.is_null() {
+                    unsafe { *pdweffect = DROPEFFECT_COPY };
+                }
+                let path_strs: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| p.to_str().map(str::to_string))
+                    .collect();
+                emit_drag(&self.app, "drop", path_strs);
+                let app_clone = self.app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::shelf::ingest_dropped_paths(&app_clone, &paths);
+                });
+            }
+        }));
         Ok(())
     }
 }

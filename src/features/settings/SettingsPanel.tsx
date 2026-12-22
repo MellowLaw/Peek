@@ -168,7 +168,45 @@ const SHORTCUT_GROUPS: { title: string; items: { id: ShortcutId; label: string }
   },
 ];
 
-function keyEventToCombo(e: KeyboardEvent): string | null {
+const STANDALONE_SHORTCUT_KEYS = new Set([
+  ...Array.from({ length: 24 }, (_, i) => `F${i + 1}`),
+  "PrintScreen",
+  "Pause",
+  "ScrollLock",
+  "Insert",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Numpad0",
+  "Numpad1",
+  "Numpad2",
+  "Numpad3",
+  "Numpad4",
+  "Numpad5",
+  "Numpad6",
+  "Numpad7",
+  "Numpad8",
+  "Numpad9",
+  "NumpadAdd",
+  "NumpadSubtract",
+  "NumpadMultiply",
+  "NumpadDivide",
+  "NumpadDecimal",
+  "MediaPlayPause",
+  "MediaTrackNext",
+  "MediaTrackPrevious",
+  "MediaStop",
+  "AudioVolumeMute",
+  "AudioVolumeUp",
+  "AudioVolumeDown",
+]);
+
+type ParsedKeyCombo =
+  | { ok: true; combo: string }
+  | { ok: false; reason: "modifier_only" | "needs_modifier" | "unsupported" };
+
+function keyEventToCombo(e: KeyboardEvent): ParsedKeyCombo {
   const modCodes = new Set([
     "ControlLeft",
     "ControlRight",
@@ -179,21 +217,20 @@ function keyEventToCombo(e: KeyboardEvent): string | null {
     "MetaLeft",
     "MetaRight",
   ]);
-  if (modCodes.has(e.code)) return null;
+  if (modCodes.has(e.code)) return { ok: false, reason: "modifier_only" };
 
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push("Super");
-  if (mods.length === 0) return null;
 
   let main: string | null = null;
   if (/^Key[A-Z]$/.test(e.code)) {
     main = e.code.slice(3);
   } else if (/^Digit[0-9]$/.test(e.code)) {
     main = e.code.slice(5);
-  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) {
     main = e.code;
   } else {
     const map: Record<string, string> = {
@@ -207,6 +244,31 @@ function keyEventToCombo(e: KeyboardEvent): string | null {
       End: "End",
       PageUp: "PageUp",
       PageDown: "PageDown",
+      PrintScreen: "PrintScreen",
+      Pause: "Pause",
+      ScrollLock: "ScrollLock",
+      Numpad0: "Numpad0",
+      Numpad1: "Numpad1",
+      Numpad2: "Numpad2",
+      Numpad3: "Numpad3",
+      Numpad4: "Numpad4",
+      Numpad5: "Numpad5",
+      Numpad6: "Numpad6",
+      Numpad7: "Numpad7",
+      Numpad8: "Numpad8",
+      Numpad9: "Numpad9",
+      NumpadAdd: "NumpadAdd",
+      NumpadSubtract: "NumpadSubtract",
+      NumpadMultiply: "NumpadMultiply",
+      NumpadDivide: "NumpadDivide",
+      NumpadDecimal: "NumpadDecimal",
+      MediaPlayPause: "MediaPlayPause",
+      MediaTrackNext: "MediaTrackNext",
+      MediaTrackPrevious: "MediaTrackPrevious",
+      MediaStop: "MediaStop",
+      AudioVolumeMute: "AudioVolumeMute",
+      AudioVolumeUp: "AudioVolumeUp",
+      AudioVolumeDown: "AudioVolumeDown",
       ArrowUp: "Up",
       ArrowDown: "Down",
       ArrowLeft: "Left",
@@ -225,8 +287,11 @@ function keyEventToCombo(e: KeyboardEvent): string | null {
     };
     main = map[e.code] ?? null;
   }
-  if (!main) return null;
-  return [...mods, main].join("+");
+  if (!main) return { ok: false, reason: "unsupported" };
+  if (mods.length === 0 && !STANDALONE_SHORTCUT_KEYS.has(main)) {
+    return { ok: false, reason: "needs_modifier" };
+  }
+  return { ok: true, combo: [...mods, main].join("+") };
 }
 
 function Keycaps({ combo }: { combo: string }) {
@@ -280,6 +345,21 @@ export function SettingsPanel() {
 
   useEffect(() => {
     if (!recordingId) return;
+    const commitCombo = (combo: string) => {
+      const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [recordingId]: combo };
+      setRecordingId(null);
+      void save({
+        shortcuts: nextMap,
+        toggleShortcut: nextMap.toggle,
+        captureShortcut: nextMap.captureRegion,
+      }).then((ok) => {
+        if (ok) {
+          flash(combo ? `Bound ${combo}` : "Shortcut cleared");
+        } else {
+          void invoke("resume_global_shortcuts").catch(() => {});
+        }
+      });
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -294,32 +374,32 @@ export function SettingsPanel() {
         !e.shiftKey &&
         !e.metaKey
       ) {
-        const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [recordingId]: "" };
-        setRecordingId(null);
-        void save({
-          shortcuts: nextMap,
-          toggleShortcut: nextMap.toggle,
-          captureShortcut: nextMap.captureRegion,
-        }).then(() => flash("Shortcut cleared"));
+        commitCombo("");
         return;
       }
-      const combo = keyEventToCombo(e);
-      if (!combo) return;
-      const nextMap = { ...DEFAULT_SHORTCUTS, ...preferences.shortcuts, [recordingId]: combo };
-      setRecordingId(null);
-      void save({
-        shortcuts: nextMap,
-        toggleShortcut: nextMap.toggle,
-        captureShortcut: nextMap.captureRegion,
-      }).then((ok) => {
-        if (ok) flash(`Bound ${combo}`);
-      });
+      const parsed = keyEventToCombo(e);
+      if (!parsed.ok) {
+        if (parsed.reason === "needs_modifier") {
+          flash("Add Ctrl/Alt/Shift for typing keys, or press F1–F24 / Numpad / PrintScreen");
+        }
+        return;
+      }
+      commitCombo(parsed.combo);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "PrintScreen") return;
+      e.preventDefault();
+      e.stopPropagation();
+      const parsed = keyEventToCombo(e);
+      if (parsed.ok) commitCombo(parsed.combo);
     };
     const onBlur = () => stopRecording();
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
     };
   }, [recordingId, preferences.shortcuts, save, stopRecording]);
@@ -850,7 +930,7 @@ export function SettingsPanel() {
         <div className="settings-stack">
           <div className="set-shortcuts-toolbar">
             <span className="set-sub-label">
-              Click any shortcut and press a combo (e.g. Ctrl+Alt+K). Esc cancels, Backspace clears.
+              Click any shortcut and press a key or combo (e.g. F2, Ctrl+Alt+K). Esc cancels, Backspace clears.
             </span>
             <button
               type="button"

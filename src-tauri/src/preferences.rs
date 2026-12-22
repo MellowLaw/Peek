@@ -61,9 +61,9 @@ pub fn default_shortcuts_map() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Validate and canonicalize a global shortcut string (e.g. `Ctrl+Alt+S`).
-/// Empty string means unassigned. Non-empty combos must include at least one modifier
-/// and one non-modifier key so normal typing is never hijacked globally.
+/// Validate and canonicalize a global shortcut string (e.g. `Ctrl+Alt+S` or `F2`).
+/// Empty string means unassigned. Dedicated function/special/numpad/media keys may be bound
+/// standalone; regular typing keys require at least one modifier so normal typing isn't hijacked.
 pub fn validate_shortcut_combo(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -97,9 +97,11 @@ pub fn validate_shortcut_combo(raw: &str) -> Result<String, String> {
     }
 
     let main_key = key.ok_or_else(|| "Shortcut needs a key alongside modifiers".to_string())?;
-    if !(has_ctrl || has_alt || has_shift || has_super) {
+    let has_mod = has_ctrl || has_alt || has_shift || has_super;
+    if !has_mod && !is_standalone_shortcut_key(&main_key) {
         return Err(
-            "Shortcut must include at least one modifier (Ctrl, Alt, Shift, or Win)".into(),
+            "Add Ctrl, Alt, Shift, or Win for typing keys, or use a function/special key like F2"
+                .into(),
         );
     }
 
@@ -118,6 +120,49 @@ pub fn validate_shortcut_combo(raw: &str) -> Result<String, String> {
     }
     out.push(main_key);
     Ok(out.join("+"))
+}
+
+fn is_standalone_shortcut_key(canonical: &str) -> bool {
+    if let Some(rest) = canonical.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return true;
+            }
+        }
+    }
+    matches!(
+        canonical,
+        "PrintScreen"
+            | "Pause"
+            | "ScrollLock"
+            | "Insert"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Numpad0"
+            | "Numpad1"
+            | "Numpad2"
+            | "Numpad3"
+            | "Numpad4"
+            | "Numpad5"
+            | "Numpad6"
+            | "Numpad7"
+            | "Numpad8"
+            | "Numpad9"
+            | "NumpadAdd"
+            | "NumpadSubtract"
+            | "NumpadMultiply"
+            | "NumpadDivide"
+            | "NumpadDecimal"
+            | "MediaPlayPause"
+            | "MediaTrackNext"
+            | "MediaTrackPrevious"
+            | "MediaStop"
+            | "AudioVolumeMute"
+            | "AudioVolumeUp"
+            | "AudioVolumeDown"
+    )
 }
 
 fn canonical_shortcut_key(lower: &str) -> Option<String> {
@@ -146,7 +191,7 @@ fn canonical_shortcut_key(lower: &str) -> Option<String> {
     }
     if let Some(rest) = lower.strip_prefix('f') {
         if let Ok(n) = rest.parse::<u8>() {
-            if (1..=12).contains(&n) {
+            if (1..=24).contains(&n) {
                 return Some(format!("F{n}"));
             }
         }
@@ -162,6 +207,31 @@ fn canonical_shortcut_key(lower: &str) -> Option<String> {
         "end" => "End",
         "pageup" | "pgup" => "PageUp",
         "pagedown" | "pgdn" => "PageDown",
+        "printscreen" | "prtsc" | "prtscr" => "PrintScreen",
+        "pause" => "Pause",
+        "scrolllock" => "ScrollLock",
+        "numpad0" | "num0" => "Numpad0",
+        "numpad1" | "num1" => "Numpad1",
+        "numpad2" | "num2" => "Numpad2",
+        "numpad3" | "num3" => "Numpad3",
+        "numpad4" | "num4" => "Numpad4",
+        "numpad5" | "num5" => "Numpad5",
+        "numpad6" | "num6" => "Numpad6",
+        "numpad7" | "num7" => "Numpad7",
+        "numpad8" | "num8" => "Numpad8",
+        "numpad9" | "num9" => "Numpad9",
+        "numpadadd" => "NumpadAdd",
+        "numpadsubtract" => "NumpadSubtract",
+        "numpadmultiply" => "NumpadMultiply",
+        "numpaddivide" => "NumpadDivide",
+        "numpaddecimal" => "NumpadDecimal",
+        "mediaplaypause" => "MediaPlayPause",
+        "mediatracknext" => "MediaTrackNext",
+        "mediatrackprevious" => "MediaTrackPrevious",
+        "mediastop" => "MediaStop",
+        "audiovolumemute" => "AudioVolumeMute",
+        "audiovolumeup" => "AudioVolumeUp",
+        "audiovolumedown" => "AudioVolumeDown",
         "up" | "arrowup" => "Up",
         "down" | "arrowdown" => "Down",
         "left" | "arrowleft" => "Left",
@@ -680,6 +750,7 @@ mod tests {
 
     #[test]
     fn validates_and_canonicalizes_shortcut_combos() {
+        use std::str::FromStr;
         assert_eq!(validate_shortcut_combo("").unwrap(), "");
         assert_eq!(
             validate_shortcut_combo("alt + ctrl + k").unwrap(),
@@ -689,7 +760,26 @@ mod tests {
             validate_shortcut_combo("shift+ctrl+space").unwrap(),
             "Ctrl+Shift+Space"
         );
+        for (raw, expected) in [
+            ("f2", "F2"),
+            ("F13", "F13"),
+            ("printscreen", "PrintScreen"),
+            ("pause", "Pause"),
+            ("scrolllock", "ScrollLock"),
+            ("insert", "Insert"),
+            ("numpad5", "Numpad5"),
+            ("mediaplaypause", "MediaPlayPause"),
+            ("Ctrl+F2", "Ctrl+F2"),
+        ] {
+            let canonical = validate_shortcut_combo(raw).unwrap();
+            assert_eq!(canonical, expected);
+            assert!(
+                tauri_plugin_global_shortcut::Shortcut::from_str(&canonical).is_ok(),
+                "global-shortcut failed to parse canonical key {canonical}"
+            );
+        }
         assert!(validate_shortcut_combo("K").is_err());
+        assert!(validate_shortcut_combo("Space").is_err());
         assert!(validate_shortcut_combo("Ctrl+Alt").is_err());
     }
 

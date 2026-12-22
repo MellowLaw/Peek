@@ -51,8 +51,10 @@ jobs:
           releaseName: "Peek v__VERSION__"
           releaseBody: |
             ### What's New in Peek v__VERSION__
-            - **Fixed Idle Pill Wrapping & Clipping**: Prevented the idle clock from wrapping onto two lines and fixed idle-pin width measurement so pinned widgets and time sit cleanly inside the notch with balanced margins
-            - **Native VSync Concave-Ear Transitions**: Paced open/close animations with Windows DWM VSync (`DwmFlush`) and `easeOutQuart`, kept concave top ears attached throughout every frame, and added a smooth content dissolve on close while preserving zero black-box artifacts
+            - **Fixed File Transfer Drag Crash**: Moved Win32 OLE `DoDragDrop` off the UI event loop onto a dedicated STA thread and hardened drag-in drop handling to eliminate crashes when transferring files
+            - **Standalone Hotkeys (`F1`–`F24`, `PrintScreen`, Numpad & Media Keys)**: Custom shortcuts now accept single function/special keys like `F2` without requiring a modifier, while still protecting normal typing keys
+            - **Volume Dial & Slider Scroll Lock**: Scrolling over the Audio dial, per-app mixer dials, or Brightness/Hover sliders now adjusts values smoothly without scrolling the panel underneath
+            - **Manual Memory Optimizer (`Controls → RAM`)**: Click the RAM readout in Controls to scan eligible minimized apps (`Notepad`, `Paint`, `Notepad++`, `SumatraPDF`) with safety checks, 5-second activity verification, explicit confirmation, and a 15-minute cooldown
 
             ### How to Download & Install
 
